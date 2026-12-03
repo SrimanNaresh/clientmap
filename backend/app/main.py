@@ -681,6 +681,51 @@ def _photon(q):
     return out
 
 
+_suggest_cache: dict = {}
+
+
+@app.get("/api/places/suggest")
+def place_suggest(q: str = "", uid: int = Depends(current_user)):
+    """Place suggestions while typing a location (free Photon / OpenStreetMap search, India only)."""
+    q = re.sub(r"\s+", " ", q).strip()[:120]
+    if len(q) < 3:
+        return []
+    key = q.lower()
+    hit = _suggest_cache.get(key)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    try:
+        r = httpx.get("https://photon.komoot.io/api/", params={"q": q, "limit": 10, "lang": "en", "bbox": "68,6,98,37"},
+                      headers=OSM_UA, timeout=10)
+        r.raise_for_status()
+        feats = r.json().get("features", [])
+    except Exception:
+        raise HTTPException(502, "Place suggestions are busy. Please try again.")
+    out, seen = [], set()
+    for f in feats:
+        p = f.get("properties", {})
+        if p.get("countrycode", "IN").upper() != "IN":
+            continue
+        lng, lat = f["geometry"]["coordinates"][:2]
+        name = p.get("name") or " ".join(filter(None, [p.get("housenumber"), p.get("street")])) or p.get("city") or ""
+        if not name:
+            continue
+        detail = ", ".join(dict.fromkeys(x for x in (p.get("street") if p.get("name") else None, p.get("locality"),
+                                                       p.get("district"), p.get("city"), p.get("county"), p.get("state"))
+                                         if x and x != name))
+        k = (name.lower(), detail.lower())
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append({"name": name, "detail": detail, "lat": lat, "lng": lng})
+        if len(out) >= 6:
+            break
+    _suggest_cache[key] = (time.time(), out)
+    if len(_suggest_cache) > 500:
+        _suggest_cache.pop(next(iter(_suggest_cache)))
+    return out
+
+
 def _geocode(q: str):
     """Tolerant place lookup: tries the full text, then a cleaned-up version, with two free geocoders,
     and only accepts a result whose name contains the main place word (e.g. 'Neelambur')."""
@@ -1044,8 +1089,10 @@ def delete_lookup(kind: str, lid: int, uid: int = Depends(current_user)):
 
 
 class NearbyIn(BaseModel):
-    lat: float
-    lng: float
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    place: Optional[str] = None      # Location wise: a typed place name, looked up instead of lat / lng
+    keyword: Optional[str] = None    # Location wise: optional search word (shop name, speciality...)
     categoryIds: List[int] = []     # empty = all categories
     radiusKm: float = 2
 
@@ -1092,12 +1139,20 @@ def _google_nearby(lat, lng, radius, cats):
         }
         if _osm_kind(cat) == "pharmacy":
             req["includedType"] = "pharmacy"
-        pr = _g_post(
-            "https://places.googleapis.com/v1/places:searchText", req,
-            "places.id,places.displayName,places.formattedAddress,places.location,places.googleMapsUri,"
-            "places.nationalPhoneNumber,places.rating,places.userRatingCount,places.currentOpeningHours.openNow,places.businessStatus",
-        )
-        for p in pr.get("places", []):
+        # Google gives 20 places a page and at most 3 pages (60) per search: read every page
+        found = []
+        for _ in range(3):
+            pr = _g_post(
+                "https://places.googleapis.com/v1/places:searchText", req,
+                "places.id,places.displayName,places.formattedAddress,places.location,places.googleMapsUri,"
+                "places.nationalPhoneNumber,places.rating,places.userRatingCount,places.currentOpeningHours.openNow,places.businessStatus,"
+                "nextPageToken",
+            )
+            found += pr.get("places", [])
+            if not pr.get("nextPageToken"):
+                break
+            req = {**req, "pageToken": pr["nextPageToken"]}
+        for p in found:
             if p["id"] in seen or "location" not in p or p.get("businessStatus") == "CLOSED_PERMANENTLY":
                 continue
             seen.add(p["id"])
@@ -1130,7 +1185,18 @@ def _osm_nearby(lat, lng, radius, cats):
     builtin = sorted({k for k in kinds.values() if k})
     out, seen = [], set()
     if builtin:
-        data = _photon_places([box], builtin) or _overpass_places([box], builtin)
+        # both free sources, merged: each one lists shops the other misses
+        # (Overpass can be slow: wait at most 20 s for it once Photon has answered with places)
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutTimeout
+        ex = ThreadPoolExecutor(max_workers=2)
+        f_op = ex.submit(lambda: _safe(lambda _: _overpass_places([box], builtin), None))
+        ph = _safe(lambda _: _photon_places([box], builtin), None)
+        try:
+            op = f_op.result(timeout=20 if (ph or {}).get("elements") else 150)
+        except FutTimeout:
+            op = None
+        ex.shutdown(wait=False)
+        data = None if ph is None and op is None else {"elements": (ph or {}).get("elements", []) + (op or {}).get("elements", [])}
         if data is None:
             raise HTTPException(502, "The places service is busy. Please search again in a minute.")
         for el in data.get("elements", []):
@@ -1170,15 +1236,25 @@ def _osm_nearby(lat, lng, radius, cats):
 
 @app.post("/api/nearby")
 def nearby(body: NearbyIn, uid: int = Depends(current_user)):
-    if not (-90 <= body.lat <= 90 and -180 <= body.lng <= 180):
+    place = re.sub(r"\s+", " ", body.place or "").strip()[:200]
+    keyword = re.sub(r"\s+", " ", body.keyword or "").strip()[:100]
+    if place:
+        body.lat, body.lng = _geocode(place)
+    if body.lat is None or body.lng is None or not (-90 <= body.lat <= 90 and -180 <= body.lng <= 180):
         raise HTTPException(400, "Invalid location")
     all_cats = [{"id": r["Id"], "name": r["Name"], "query": r["Value"] or r["Name"]} for r in _lookup_rows(uid, "near_cat")]
-    cats = [c for c in all_cats if not body.categoryIds or c["id"] in body.categoryIds]
+    by_word = bool(keyword and not body.categoryIds)   # Location wise: search word with no category = look up the word only
+    if by_word:
+        norm = lambda t: re.sub(r"[^a-z0-9]+", " ", t.lower()).strip().removesuffix("s")
+        same = [c for c in all_cats if norm(c["name"]) == norm(keyword)]   # "Pharmacy" / "labs" → that category
+        cats = same or [{"id": 0, "name": keyword.title(), "query": keyword}]
+    else:
+        cats = [c for c in all_cats if not body.categoryIds or c["id"] in body.categoryIds]
     if not cats:
         raise HTTPException(400, "Choose a category")
     cats = cats[:NEAR_MAX_CATS]
     radius = round(min(50.0, max(0.1, body.radiusKm)) * 1000)
-    key = (round(body.lat, 3), round(body.lng, 3), tuple((c["id"], c["query"]) for c in cats), radius)
+    key = (round(body.lat, 3), round(body.lng, 3), tuple((c["id"], c["query"]) for c in cats), radius, keyword.lower())
     hit = _nearby_cache.get(key)
     if hit and time.time() - hit[0] < 1800:
         return hit[1]
@@ -1189,11 +1265,25 @@ def nearby(body: NearbyIn, uid: int = Depends(current_user)):
         raise HTTPException(429, "Daily search limit reached")
     q.append(now)
 
-    places = _google_nearby(body.lat, body.lng, radius, cats) if MAPS_SERVER_KEY else _osm_nearby(body.lat, body.lng, radius, cats)
+    provider, places = "osm", None
+    if MAPS_SERVER_KEY:
+        # Google: look the search word up inside each category, e.g. "apollo pharmacy"
+        g_cats = [{**c, "query": f"{keyword} {c['query']}"} for c in cats] if keyword and not by_word else cats
+        try:
+            places, provider = _google_nearby(body.lat, body.lng, radius, g_cats), "google"
+        except HTTPException as e:   # key not allowed for Places API, quota, billing... use the free data instead
+            if not str(e.detail).startswith("Google API error"):
+                raise
+    if places is None:
+        places = _osm_nearby(body.lat, body.lng, radius, cats)
+        if keyword and not by_word:   # free data: keep only places whose name or address has the word
+            kw = keyword.lower()
+            places = [p for p in places if kw in f"{p['name']} {p['address']}".lower()]
     for p in places:
         p["distanceM"] = round(_dist_m(body.lat, body.lng, p["lat"], p["lng"]))
     places = sorted((p for p in places if p["distanceM"] <= radius * 1.05), key=lambda p: p["distanceM"])[:80]
-    out = {"provider": "google" if MAPS_SERVER_KEY else "osm", "radiusM": radius, "places": places}
+    out = {"provider": provider, "radiusM": radius, "places": places,
+           "center": {"lat": body.lat, "lng": body.lng}}
     _nearby_cache[key] = (time.time(), out)
     if len(_nearby_cache) > 300:
         _nearby_cache.pop(next(iter(_nearby_cache)))
@@ -1215,6 +1305,7 @@ class PlanItemIn(BaseModel):
     mapsUrl: Optional[str] = None
     rating: Optional[float] = None
     ratingCount: Optional[int] = None
+    notes: Optional[str] = None
 
 
 class PlanBulkIn(BaseModel):
@@ -1280,10 +1371,10 @@ def add_plan(body: PlanBulkIn, uid: int = Depends(current_user)):
                 skipped += 1
                 continue
             cur.execute(
-                "INSERT INTO PlanVisits(UserId,PlaceId,Name,Category,Address,Phone,Latitude,Longitude,MapsUrl,Rating,RatingCount,PlanDate) "
-                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "INSERT INTO PlanVisits(UserId,PlaceId,Name,Category,Address,Phone,Latitude,Longitude,MapsUrl,Rating,RatingCount,PlanDate,Notes) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (uid, s(it.placeId, 300), name[:300], s(it.category, 100), s(it.address, 600), s(it.phone, 60),
-                 it.lat, it.lng, s(it.mapsUrl, 1000), it.rating, it.ratingCount, body.planDate),
+                 it.lat, it.lng, s(it.mapsUrl, 1000), it.rating, it.ratingCount, body.planDate, s(it.notes, 2000)),
             )
             if it.placeId:
                 ids.add(it.placeId)

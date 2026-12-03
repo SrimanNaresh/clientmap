@@ -121,7 +121,7 @@ $$('[data-logout]').forEach(b => b.addEventListener('click', async () => {
 const closeDrawer = () => NAV.close();
 
 const ROUTES = {
-  '': dashboard, projects, customers, share, route: routeView, near: nearView, plan: planView, visits, visit: visitForm,
+  '': dashboard, projects, customers, share, route: routeView, near: nearView, area: areaView, plan: planView, visits, visit: visitForm,
   followups, invoice: invoiceView, invoices, password: passwordView, voice: voiceView,
 };
 async function router() {
@@ -425,14 +425,15 @@ function loadMaps() {
   return mapsPromise;
 }
 // ------------------------------------------------------------ near me (pharmacies / labs around the current location)
-let nearState = null;   // kept while the app is open, so going back shows the last results
+let nearState = null;
+const NEAR_DEFAULT_KM = 2;   // Near Me distance when none is selected   // kept while the app is open, so going back shows the last results
 const normName = s => String(s || '').toLowerCase().replace(/[^a-z0-9஀-௿]+/g, ' ').trim();
 // one colour per category: first two keep the old pharmacy green / lab purple
 const CAT_COLORS = ['#16a34a', '#9333ea', '#2563eb', '#ea580c', '#0891b2', '#db2777', '#ca8a04', '#4f46e5'];
-const catColor = id => { const i = (nearState?.cats || []).findIndex(c => c.id === id); return i < 0 ? '#64748b' : CAT_COLORS[i % CAT_COLORS.length]; };
+const catColor = id => { const i = (nearState?.cats || areaState?.cats || []).findIndex(c => c.id === id); return i < 0 ? '#64748b' : CAT_COLORS[i % CAT_COLORS.length]; };
 async function nearView() {
   title('Near Me');
-  const st = nearState || { loc: null, catId: 'all', km: 2, data: null, filter: '' };
+  const st = nearState || { loc: null, catId: 'all', km: null, data: null, filter: '' };
   nearState = st;
   try { [st.cats, st.kms] = await Promise.all([api('GET', '/api/lookups/near_cat'), api('GET', '/api/lookups/near_km')]); }
   catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; return; }
@@ -443,8 +444,8 @@ async function nearView() {
       <div class="nm-loc-txt" id="nmLocTxt"></div>
     </div>
     <div class="nm-row">
-      <div class="nm-pick"><label>Category<select id="nmCat"></select></label><button type="button" class="btn" data-mgr="cat" aria-expanded="false">Manage</button></div>
-      <div class="nm-pick"><label>Within<select id="nmRad"></select></label><button type="button" class="btn" data-mgr="km" aria-expanded="false">Manage</button></div>
+      <div class="nm-pick"><label>Category <span class="lw-opt">(optional)</span><select id="nmCat"></select></label><button type="button" class="btn" data-mgr="cat" aria-expanded="false">Manage</button></div>
+      <div class="nm-pick"><label>Within <span class="lw-opt">(optional)</span><select id="nmRad"></select></label><button type="button" class="btn" data-mgr="km" aria-expanded="false">Manage</button></div>
       <button type="button" class="btn primary nm-go" id="nmGo"><svg class="ic"><use href="#i-search"/></svg>Search</button>
     </div>
     <div class="lk-panel" id="lkCat" hidden></div>
@@ -455,14 +456,15 @@ async function nearView() {
   const locTxt = $('#nmLocTxt'), go = $('#nmGo'), catSel = $('#nmCat'), kmSel = $('#nmRad');
   const fillSelects = () => {
     if (st.catId !== 'all' && !st.cats.some(c => c.id === st.catId)) st.catId = 'all';
-    if (!st.kms.some(k => Number(k.value) === st.km)) st.km = Number((st.kms.find(k => Number(k.value) >= 2) || st.kms[0])?.value || 2);
-    catSel.innerHTML = `<option value="all">All</option>` + st.cats.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
-    kmSel.innerHTML = st.kms.map(k => `<option value="${esc(k.value)}">${esc(k.name)}</option>`).join('');
-    catSel.value = String(st.catId); kmSel.value = String(st.km);
+    if (st.km != null && !st.kms.some(k => Number(k.value) === st.km)) st.km = null;
+    // "Select …" placeholders: no category = all categories, no distance = NEAR_DEFAULT_KM
+    catSel.innerHTML = `<option value="all">Select category</option>` + st.cats.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
+    kmSel.innerHTML = `<option value="">Select distance</option>` + st.kms.map(k => `<option value="${esc(k.value)}">${esc(k.name)}</option>`).join('');
+    catSel.value = String(st.catId); kmSel.value = st.km == null ? '' : String(st.km);
   };
   fillSelects();
   catSel.onchange = () => { st.catId = catSel.value === 'all' ? 'all' : Number(catSel.value); };
-  kmSel.onchange = () => { st.km = Number(kmSel.value); };
+  kmSel.onchange = () => { st.km = kmSel.value === '' ? null : Number(kmSel.value); };
 
   // Manage panels: add / edit / delete categories and distances inline (keeps the form as it is)
   const LK = {
@@ -547,7 +549,7 @@ async function nearView() {
     go.disabled = true; go.lastChild.textContent = 'Searching…';
     $('#nmRes').innerHTML = '<div class="card empty">Searching nearby…</div>';
     try {
-      st.data = await api('POST', '/api/nearby', { lat: st.loc.lat, lng: st.loc.lng, categoryIds: st.catId === 'all' ? [] : [st.catId], radiusKm: st.km });
+      st.data = await api('POST', '/api/nearby', { lat: st.loc.lat, lng: st.loc.lng, categoryIds: st.catId === 'all' ? [] : [st.catId], radiusKm: st.km ?? NEAR_DEFAULT_KM });
       st.searchedLabel = st.catId === 'all' ? 'places' : (st.cats.find(c => c.id === st.catId)?.name || 'places');
       st.filter = ''; st.sel = new Set(); drawNear();
     } catch (e) { $('#nmRes').innerHTML = ''; toast(e.message, true); }
@@ -556,22 +558,23 @@ async function nearView() {
   if (st.data) drawNear();
 }
 const planKey = p => `${normName(p.name)}|${normName(p.address)}`;
-const isPlanned = p => !!(nearState?.planned && (nearState.planned.has(p.id) || nearState.planned.has(planKey(p))));
-function drawNear() {
-  const st = nearState, d = st.data, res = $('#nmRes'); if (!res) return;
+const isPlanned = (p, st = nearState) => !!(st?.planned && (st.planned.has(p.id) || st.planned.has(planKey(p))));
+function drawNear(st = nearState) {
+  const d = st.data, res = $('#nmRes'); if (!res) return;
   st.sel ||= new Set();
   const counts = d.places.reduce((a, p) => (a[p.categoryName] = (a[p.categoryName] || 0) + 1, a), {});
   const summary = Object.entries(counts).map(([c, n]) => `${esc(c)}: ${n}`).join(' · ');
-  if (!d.places.length) { res.innerHTML = `<div class="card empty">No ${esc(st.searchedLabel || 'places')} found within ${km(d.radiusM)}. Try a wider distance.</div>`; return; }
+  if (!d.places.length) { res.innerHTML = `<div class="card empty">No ${esc(st.searchedLabel || 'places')} found within ${km(d.radiusM)}${st.keyword && !st.searchedLabel?.includes(st.keyword) ? ` matching “${esc(st.keyword)}”` : ''}. Try a wider distance${st.keyword ? ' or another search word' : ''}.${d.provider === 'osm' && CFG.routeProvider === 'google' ? '<br><span class="muted">Google search is not available right now (the Google key is not allowed to use Places API), so only the free OpenStreetMap data was searched. It has few shops for many towns.</span>' : ''}</div>`; return; }
   res.innerHTML = `<div class="nm-bar"><b>${d.places.length} place${d.places.length === 1 ? '' : 's'} within ${km(d.radiusM)}</b><span class="muted">${summary}</span>
       <input id="nmQ" placeholder="Filter by name or area…" value="${esc(st.filter)}"></div>
+    ${d.provider === 'osm' && CFG.routeProvider === 'google' ? '<p class="nm-note nm-warn">Showing free OpenStreetMap data only, which lists far fewer shops than Google Maps. Google search is off because the server Google key is not allowed to use <b>Places API (New)</b>. Allow it on the key in Google Cloud to get every place Google shows.</p>' : ''}
     <div class="nm-bulk" id="nmBulk"></div>
     <div class="nm-list" id="nmList"></div>`;
   let rows = [];
   // bulk bar: select all (shown rows) + add the selected places to Plan to Visit
   const drawBulk = () => {
-    const pickable = rows.filter(p => !isPlanned(p));
-    const n = [...st.sel].filter(id => d.places.some(p => p.id === id && !isPlanned(p))).length;
+    const pickable = rows.filter(p => !isPlanned(p, st));
+    const n = [...st.sel].filter(id => d.places.some(p => p.id === id && !isPlanned(p, st))).length;
     const all = pickable.length > 0 && pickable.every(p => st.sel.has(p.id));
     $('#nmBulk').innerHTML = `<label class="nm-all"><input type="checkbox" id="nmAll" ${all ? 'checked' : ''} ${pickable.length ? '' : 'disabled'}>
         Select all${pickable.length ? ` (${pickable.length})` : ''}</label>
@@ -579,11 +582,12 @@ function drawNear() {
       <label class="nm-date">Visit on<input type="date" id="nmPlanDate" value="${esc(st.planDate || '')}"></label>
       <button type="button" class="btn primary sm" id="nmAddPlan" ${n ? '' : 'disabled'}><svg class="ic"><use href="#i-cal"/></svg>Add ${n || ''} to Plan to Visit</button>
       <a class="btn sm" href="#/plan">Open plan</a>`;
+    st.onChange?.();
     const box = $('#nmAll'); box.indeterminate = !all && pickable.some(p => st.sel.has(p.id));
     box.onchange = () => { pickable.forEach(p => box.checked ? st.sel.add(p.id) : st.sel.delete(p.id)); draw(); };
     $('#nmPlanDate').onchange = e => { st.planDate = e.target.value; };
     $('#nmAddPlan').onclick = async e => {
-      const b = e.currentTarget, items = d.places.filter(p => st.sel.has(p.id) && !isPlanned(p));
+      const b = e.currentTarget, items = d.places.filter(p => st.sel.has(p.id) && !isPlanned(p, st));
       if (!items.length) return;
       b.disabled = true;
       try {
@@ -603,7 +607,7 @@ function drawNear() {
     rows = d.places.filter(p => !q || `${p.name} ${p.address}`.toLowerCase().includes(q));
     const dir = p => `https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}`;
     $('#nmList').innerHTML = rows.length ? rows.map((p, i) => `<article class="nm-card${st.sel.has(p.id) ? ' sel' : ''}">
-        <div class="nm-top">${isPlanned(p) ? '<span class="nm-n done" title="In Plan to Visit">✓</span>'
+        <div class="nm-top">${isPlanned(p, st) ? '<span class="nm-n done" title="In Plan to Visit">✓</span>'
           : `<label class="nm-pickbox" title="Select"><input type="checkbox" data-pick="${esc(p.id)}" ${st.sel.has(p.id) ? 'checked' : ''} aria-label="Select ${esc(p.name)}"><span>${i + 1}</span></label>`}<div class="nm-main"><b>${esc(p.name)}</b>
           <div class="nm-meta"><span class="nm-cat" style="--c:${catColor(p.category)}">${esc(p.categoryName)}</span><span>${km(p.distanceM)} away</span>
           ${p.openNow === true ? '<span class="nm-open">Open now</span>' : p.openNow === false ? '<span class="nm-closed">Closed now</span>' : ''}
@@ -612,8 +616,8 @@ function drawNear() {
         ${p.phone ? `<div class="nm-phone"><a href="tel:${esc(p.phone.replace(/\s+/g, ''))}">${esc(p.phone)}</a></div>` : ''}
         <div class="nm-acts">${p.phone ? `<a class="btn sm" href="tel:${esc(p.phone.replace(/\s+/g, ''))}">Call</a>` : ''}
           <a class="btn sm primary" href="${dir(p)}" target="_blank" rel="noopener">Directions</a>
-          <a class="btn sm" href="${esc(p.mapsUrl)}" target="_blank" rel="noopener">View on map</a>
-          ${isPlanned(p) ? '<span class="nm-saved nm-planned">✓ Planned</span>' : ''}
+          <a class="btn sm" href="${esc(p.mapsUrl)}" target="_blank" rel="noopener" data-ll="${p.lat},${p.lng}">View on map</a>
+          ${isPlanned(p, st) ? '<span class="nm-saved nm-planned">✓ Planned</span>' : ''}
           ${st.saved?.has(normName(p.name)) ? '<span class="nm-saved">✓ Saved</span>'
             : `<button type="button" class="btn sm nm-save" data-save="${esc(p.id)}"><svg class="ic"><use href="#i-plus"/></svg>Save</button>`}</div>
       </article>`).join('') : '<div class="card empty">No places match the filter.</div>';
@@ -631,7 +635,479 @@ function drawNear() {
     drawBulk();
   };
   $('#nmQ').oninput = e => { st.filter = e.target.value; draw(); };
+  st.redraw = draw;
   draw();
+}
+
+// ------------------------------------------------------------ location wise (places around a typed location)
+let areaState = null;
+const AREA_ANY_KM = 10;   // "Any distance" on Location wise   // kept while the app is open, like Near Me
+async function areaView() {
+  title('Location wise');
+  const st = areaState || { text: '', place: '', keyword: '', data: null, filter: '' };
+  areaState = st;
+  try { st.cats = await api('GET', '/api/lookups/near_cat'); }   // only for the category colours on results
+  catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; return; }
+  view.innerHTML = `<div class="toolbar"><h2 class="grow">Location wise</h2></div>
+  <form class="card grid lw-form" id="lwForm" autocomplete="off">
+    <label for="lwPlace">Location</label>
+    <div class="lw-row">
+      <div class="lw-place">
+        <input id="lwPlace" required maxlength="200" placeholder="e.g. Sulur bus stand near Pharmacy" value="${esc(st.text || '')}"
+          role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="lwSug">
+        <ul class="lw-sug" id="lwSug" role="listbox" hidden></ul></div>
+      <button type="submit" class="btn primary nm-go" id="lwGo"><svg class="ic"><use href="#i-search"/></svg>Search</button>
+    </div>
+  </form>
+  <div id="lwMap"></div>
+  <div id="nmRes"></div>`;
+  const go = $('#lwGo');
+  // Map panel: "Plan map" = our results as pins (Add to Plan / Add to trip / Round trip);
+  // "Google Maps" = Google's own map for the same search (view only, no API key needed)
+  const showMap = q => {
+    st.mapQ = q;
+    const tab = st.mapTab || 'plan';
+    $('#lwMap').innerHTML = `<div class="card lw-map">
+      <div class="lw-map-head">
+        <div class="lw-tabs" role="tablist">
+          <button type="button" role="tab" data-tab="plan" aria-selected="${tab === 'plan'}">Plan map</button>
+          <button type="button" role="tab" data-tab="google" aria-selected="${tab === 'google'}">Google Maps</button></div>
+        <span class="muted lw-q">${esc(q)}</span>
+        <button type="button" class="btn sm primary" id="lwTrip"><svg class="ic"><use href="#i-route"/></svg>Round trip</button>
+        <a class="btn sm" href="https://www.google.com/maps/search/${encodeURIComponent(q)}" target="_blank" rel="noopener">Open in Google Maps</a></div>
+      <div class="lw-trip" id="lwTripBox" hidden></div>
+      <div class="lw-canvas" id="lwCanvas" ${tab === 'plan' ? '' : 'hidden'}><div class="empty">Searching…</div></div>
+      <div class="lw-canvas" id="lwGcanvas" hidden></div>
+      <iframe id="lwGmap" title="Google Maps: ${esc(q)}" ${tab === 'google' ? '' : 'hidden'} loading="lazy" referrerpolicy="no-referrer-when-downgrade" allowfullscreen
+        src="https://www.google.com/maps?q=${encodeURIComponent(q)}&hl=en&output=embed"></iframe>
+      <div class="lw-gplan" id="lwGPlan" ${tab === 'google' ? '' : 'hidden'}></div></div>`;
+    $$('[data-tab]', $('#lwMap')).forEach(b => b.onclick = () => {
+      st.mapTab = b.dataset.tab;
+      $$('[data-tab]', $('#lwMap')).forEach(x => x.setAttribute('aria-selected', String(x === b)));
+      showTab();
+    });
+    const showTab = () => {
+      const g = st.mapTab === 'google', live = g && !!GT?.el?.isConnected;
+      $('#lwCanvas').hidden = g; $('#lwGcanvas').hidden = !live; $('#lwGmap').hidden = $('#lwGPlan').hidden = !g || live;
+      if (!g) areaMapRefit(); else { drawGPlan(); drawGoogleTab(); }
+    };
+    st.showTab = showTab;
+    $('#lwTrip').onclick = () => { $('[data-tab="plan"]', $('#lwMap')).click(); buildTrip(); };
+  };
+  if (st.mapQ) { showMap(st.mapQ); if (st.data) { drawAreaMap(); st.showTab(); } }
+  // "View on map" on a result card -> open that pin on the Plan map instead of a new tab
+  $('#nmRes').addEventListener('click', e => {
+    const a = e.target.closest('[data-ll]'); if (!a || !$('#lwCanvas')) return;
+    e.preventDefault();
+    const p = st.data?.places.find(x => `${x.lat},${x.lng}` === a.dataset.ll); if (!p) return;
+    if (st.mapTab === 'google') $('[data-tab="plan"]', $('#lwMap')).click();
+    areaMapFocus(p);
+    $('#lwMap').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  // Location suggestions while typing (like Google Maps)
+  const placeIn = $('#lwPlace'), sugBox = $('#lwSug');
+  let sugs = [], active = -1, timer = 0, seq = 0;
+  // one box like Google Maps: "Sulur bus stand near Pharmacy", "Pharmacy near Sulur", "Apollo in Attur" → place + what to look for
+  const KIND_WORDS = /\b(pharma\w*|medicals?|chemists?|drugs?|labs?|laborator\w*|diagnos\w*|scans?|clinics?|hospitals?|doctors?|dent\w*|shops?|stores?|hotels?|restaurants?|banks?|atms?|schools?|colleges?|petrol|bunks?)\b/i;
+  const isKind = w => KIND_WORDS.test(w) || (st.cats || []).some(c => normName(w).includes(normName(c.name).replace(/s$/, '')));
+  const parse = text => {
+    const t = text.replace(/\s+/g, ' ').trim();
+    let m = t.match(/^(.+?)\s+(?:in|at)\s+(.+)$/i);   // "Apollo in Attur" — always <what> in <place>
+    if (m) return { place: m[2], keyword: m[1] };
+    m = t.match(/^(.+?)\s+(?:near\s*by|nearby|near|around)\s+(.+)$/i);
+    if (!m) return { place: t, keyword: '' };
+    // "<place> near <kind>" (Sulur bus stand near Pharmacy) unless only the first part is a kind (Pharmacy near Sulur)
+    return isKind(m[1]) && !isKind(m[2]) ? { place: m[2], keyword: m[1] } : { place: m[1], keyword: m[2] };
+  };
+  const closeSug = () => { sugBox.hidden = true; placeIn.setAttribute('aria-expanded', 'false'); active = -1; };
+  const drawSug = () => {
+    if (!sugs.length) return closeSug();
+    sugBox.innerHTML = sugs.map((g, i) => `<li role="option" id="lwSug${i}" data-i="${i}" class="${i === active ? 'on' : ''}" aria-selected="${i === active}">
+      <svg class="ic"><use href="#i-pin"/></svg><span><b>${esc(g.name)}</b> <span class="muted">${esc(g.detail)}</span></span></li>`).join('');
+    sugBox.hidden = false; placeIn.setAttribute('aria-expanded', 'true');
+    placeIn.setAttribute('aria-activedescendant', active >= 0 ? `lwSug${active}` : '');
+  };
+  const pickSug = i => {
+    const g = sugs[i]; if (!g) return;
+    const { keyword } = parse(placeIn.value);
+    st.place = [g.name, g.detail].filter(Boolean).join(', ');
+    placeIn.value = keyword ? `${st.place} near ${keyword}` : st.place;
+    st.pick = { lat: g.lat, lng: g.lng, text: st.place };
+    sugs = []; closeSug();
+  };
+  placeIn.oninput = () => {
+    clearTimeout(timer); st.pick = null;
+    const { place } = parse(placeIn.value);
+    if (place.length < 3) { sugs = []; return closeSug(); }
+    timer = setTimeout(async () => {
+      const my = ++seq;
+      try { const r = await api('GET', `/api/places/suggest?q=${encodeURIComponent(place)}`); if (my !== seq) return; sugs = r; active = -1; drawSug(); }
+      catch { if (my === seq) { sugs = []; closeSug(); } }
+    }, 300);
+  };
+  placeIn.onkeydown = e => {
+    if (sugBox.hidden) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); active = (active + (e.key === 'ArrowDown' ? 1 : -1) + sugs.length) % sugs.length; drawSug(); }
+    else if (e.key === 'Enter' && active >= 0) { e.preventDefault(); pickSug(active); }
+    else if (e.key === 'Escape') closeSug();
+  };
+  sugBox.onmousedown = e => { const li = e.target.closest('li'); if (li) { e.preventDefault(); pickSug(Number(li.dataset.i)); } };
+  placeIn.onblur = () => setTimeout(closeSug, 150);
+
+  api('GET', '/api/customers').then(cs => { st.saved = new Set(cs.map(c => normName(c.name))); if (st.data) drawNear(st); }).catch(() => {});
+  loadPlanRows(st).then(() => { if (st.data) { drawNear(st); drawGPlan(); } }).catch(() => {});
+
+  // no category / distance on this screen: all categories (or only the Search word when one is typed), up to AREA_ANY_KM
+  $('#lwForm').onsubmit = async e => {
+    e.preventDefault();
+    closeSug(); clearTimeout(timer); seq++;
+    st.text = placeIn.value.trim();
+    ({ place: st.place, keyword: st.keyword } = parse(st.text));
+    if (!st.place) return toast('Enter a location', true);
+    const at = st.pick && st.pick.text === st.place ? { lat: st.pick.lat, lng: st.pick.lng } : { place: st.place };
+    AM = null; showMap(st.keyword ? `${st.keyword} near ${st.place}` : st.place);
+    go.disabled = true; go.lastChild.textContent = 'Searching…';
+    $('#nmRes').innerHTML = `<div class="card empty">Searching ${st.keyword ? `“${esc(st.keyword)}” ` : ''}around ${esc(st.place)}…</div>`;
+    try {
+      st.data = await api('POST', '/api/nearby', { ...at, keyword: st.keyword || null, categoryIds: [], radiusKm: AREA_ANY_KM });
+      st.searchedLabel = st.keyword ? `“${st.keyword}”` : 'places';
+      st.filter = ''; st.sel = new Set(); st.trip = []; st.gPick = ''; GT = null; drawNear(st); drawAreaMap(); st.showTab?.();
+    } catch (err) {
+      $('#nmRes').innerHTML = ''; toast(err.message, true); drawGPlan(err.message);
+      if ($('#lwCanvas')) $('#lwCanvas').innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    }
+    finally { go.disabled = false; go.lastChild.textContent = 'Search'; }
+  };
+  st.onChange = () => areaMapPins();
+  if (st.data) drawNear(st);
+}
+
+// ---------- Location wise map: Google map when the browser key works here, else the free OpenStreetMap map
+let AM = null;   // map adapter: same calls for Google and OpenStreetMap
+const tripOf = st => (st.trip || []).map(id => st.data.places.find(p => p.id === id)).filter(Boolean);
+const pinHtml = (txt, bg, big) => {
+  const s = big ? 30 : 24;
+  return `<div style="background:${bg};color:#fff;width:${s}px;height:${s}px;border-radius:50%;display:grid;place-items:center;font:700 ${big ? 13 : 11}px system-ui;border:${big ? 3 : 2}px solid ${big ? '#111827' : '#fff'};box-shadow:0 1px 4px rgba(0,0,0,.45);cursor:pointer">${txt}</div>`;
+};
+async function drawAreaMap(forceFree) {
+  const st = areaState, box = $('#lwCanvas'); if (!st?.data || !box) return;
+  box.innerHTML = '';
+  const el = document.createElement('div'); el.className = 'lw-canvas-map'; box.appendChild(el);
+  const c = st.data.center;
+  if (CFG.mapsBrowserKey && !googleFailed && !forceFree) {
+    try {
+      await loadMaps();
+      const { AdvancedMarkerElement } = await google.maps.importLibrary('marker');
+      const map = new google.maps.Map(el, { center: c, zoom: 14, mapId: CFG.mapId || 'DEMO_MAP_ID', gestureHandling: 'greedy', streetViewControl: false, mapTypeControl: true, fullscreenControl: true });
+      const info = new google.maps.InfoWindow();
+      AM = {
+        kind: 'google', map, markers: {}, line: null,
+        marker(pos, html, title, onClick, z) {
+          const d = document.createElement('div'); d.innerHTML = html;
+          const m = new AdvancedMarkerElement({ map, position: { lat: pos.lat, lng: pos.lng }, content: d.firstElementChild, title, zIndex: z || 1 });
+          if (onClick) m.addListener('click', onClick);
+          return { remove: () => { m.map = null; }, m };
+        },
+        popup(h, node) { info.setContent(node); info.open({ map, anchor: h.m }); },
+        closePopup() { info.close(); },
+        path(pts) {
+          if (this.line) this.line.setMap(null);
+          this.line = pts ? new google.maps.Polyline({ path: pts.map(p => ({ lat: p.lat, lng: p.lng })), map, strokeColor: '#1d6fb8', strokeOpacity: .9, strokeWeight: 4 }) : null;
+        },
+        fit(pts) {
+          if (pts.length < 2) { map.setCenter(pts[0] || c); map.setZoom(15); return; }
+          const b = new google.maps.LatLngBounds(); pts.forEach(p => b.extend({ lat: p.lat, lng: p.lng })); map.fitBounds(b, 50);
+        },
+        focus(p) { map.panTo({ lat: p.lat, lng: p.lng }); map.setZoom(17); },
+      };
+      areaMapPins(true);
+      return;
+    } catch { /* fall through to the free map */ }
+  }
+  try { await loadLeaflet(); } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (!el.isConnected) return;
+  const map = L.map(el);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, referrerPolicy: 'strict-origin-when-cross-origin', attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+  map.setView([c.lat, c.lng], 14);
+  AM = {
+    kind: 'osm', map, markers: {}, line: null,
+    marker(pos, html, title, onClick, z) {
+      const m = L.marker([pos.lat, pos.lng], { title, zIndexOffset: (z || 1) * 100,
+        icon: L.divIcon({ className: '', html, iconSize: [30, 30], iconAnchor: [15, 15], popupAnchor: [0, -14] }) }).addTo(map);
+      if (onClick) m.on('click', onClick);
+      return { remove: () => m.remove(), m };
+    },
+    popup(h, node) { L.popup({ maxWidth: 290 }).setLatLng(h.m.getLatLng()).setContent(node).openOn(map); },
+    closePopup() { map.closePopup(); },
+    path(pts) {
+      if (this.line) this.line.remove();
+      this.line = pts ? L.polyline(pts.map(p => [p.lat, p.lng]), { color: '#1d6fb8', weight: 4, opacity: .9, dashArray: '8 6' }).addTo(map) : null;
+    },
+    fit(pts) {
+      if (pts.length < 2) { const p = pts[0] || c; map.setView([p.lat, p.lng], 15); return; }
+      map.fitBounds(pts.map(p => [p.lat, p.lng]), { padding: [40, 40] });
+    },
+    focus(p) { map.setView([p.lat, p.lng], 17); },
+  };
+  setTimeout(() => map.invalidateSize(), 50);
+  areaMapPins(true);
+}
+// draw / redraw every pin (at most 80): start point, places (category colour, green = planned), trip stops numbered in visiting order
+function areaMapPins(fit) {
+  const st = areaState; if (!AM || !st?.data || !$('#lwCanvas')) return;
+  Object.values(AM.markers).forEach(h => h.remove()); AM.markers = {};
+  const c = st.data.center, trip = tripOf(st);
+  AM.markers.__start = AM.marker(c, pinHtml('A', '#111827', true), `Start: ${st.place}`, null, 99);
+  st.data.places.forEach((p, i) => {
+    const t = trip.indexOf(p);
+    const bg = t >= 0 ? '#1d6fb8' : isPlanned(p, st) ? '#16a34a' : catColor(p.category);
+    AM.markers[p.id] = AM.marker(p, pinHtml(t >= 0 ? t + 1 : i + 1, bg, t >= 0 || st.sel?.has(p.id)), p.name, () => areaMapPopup(p), t >= 0 ? 50 : 2);
+  });
+  AM.path(trip.length ? [c, ...trip, c] : null);
+  const tb = $('#lwTrip'); if (tb) tb.lastChild.textContent = trip.length ? `Round trip (${trip.length})` : 'Round trip';
+  if (fit) AM.fit([c, ...st.data.places]);
+  drawTripBox();
+}
+// Google Maps tab: Google's card can't be changed, so pick the place you clicked here and plan it
+function drawGPlan(error) {
+  const st = areaState, box = $('#lwGPlan'); if (!st || !box || box.hidden) return;
+  if (!st.data) { box.innerHTML = `<div class="muted">${esc(error || 'Searching…')}</div>`; return; }
+  const ps = [...st.data.places].sort((a, b) => (a.distanceM ?? 0) - (b.distanceM ?? 0));
+  if (!ps.length) { box.innerHTML = '<div class="muted">No places found to plan.</div>'; return; }
+  const p = ps.find(x => x.id === st.gPick);
+  box.innerHTML = `<label for="lwGPick"><b>Plan a place from this map</b> <span class="muted">Pick the place you clicked on the Google map</span></label>
+    <select id="lwGPick"><option value="">Choose a place…</option>${ps.map(x => `<option value="${esc(x.id)}" ${x.id === st.gPick ? 'selected' : ''}>${isPlanned(x, st) ? '✓ ' : ''}${esc(x.name)} · ${km(x.distanceM)}${x.address ? ` · ${esc(x.address.slice(0, 60))}` : ''}</option>`).join('')}</select>
+    <div id="lwGPlanForm"></div>`;
+  $('#lwGPick').onchange = e => { st.gPick = e.target.value; drawGPlan(); };
+  if (p) {
+    const info = document.createElement('div'); info.className = 'lw-gplan-info';
+    info.innerHTML = `<b>${esc(p.name)}</b> <span class="muted">${esc(p.categoryName)} · ${km(p.distanceM)} from start${p.rating ? ` · ★ ${Number(p.rating).toFixed(1)}${p.ratingCount ? ` (${p.ratingCount})` : ''}` : ''}</span>
+      <div class="muted">${esc(p.address || 'Address not listed')}</div>`;
+    $('#lwGPlanForm').append(info, planDetailsForm(p, st, () => { st.redraw?.(); areaMapPins(); gTabPins(); drawGPlan(); }));
+  }
+}
+function areaMapRefit() { if (AM?.kind === 'osm') setTimeout(() => AM.map.invalidateSize(), 30); }
+function areaMapFocus(p) { if (!AM) return; AM.focus(p); areaMapPopup(p); }
+// pop-up card for one place: details, trip / directions, and the Plan details form.
+// opts.trip = show "Add to trip" (search results only); opts.refresh() redraws whichever map shows it
+function placeCard(p, st, opts = {}) {
+  const inTrip = (st.trip || []).includes(p.id);
+  const node = document.createElement('div'); node.className = 'lw-pop';
+  const meta = [p.categoryName, p.distanceM != null ? `${km(p.distanceM)} from start` : '',
+    p.rating ? `★ ${Number(p.rating).toFixed(1)}${p.ratingCount ? ` (${p.ratingCount})` : ''}` : ''].filter(Boolean).join(' · ');
+  node.innerHTML = `<b class="lw-pop-name">${esc(p.name)}</b>
+    ${meta ? `<div class="muted">${esc(meta)}</div>` : ''}
+    <div class="lw-pop-addr">${esc(p.address) || '<span class="muted">Address not listed</span>'}</div>
+    ${p.phone ? `<div><a href="tel:${esc(p.phone.replace(/\s+/g, ''))}">${esc(p.phone)}</a></div>` : ''}
+    <div class="lw-pop-acts">
+      ${opts.trip ? `<button type="button" class="btn sm" data-a="trip">${inTrip ? 'Remove from trip' : '+ Add to trip'}</button>` : ''}
+      <a class="btn sm" href="https://www.google.com/maps/dir/?api=1&destination=${p.lat},${p.lng}" target="_blank" rel="noopener">Directions</a></div>`;
+  node.appendChild(planDetailsForm(p, st, () => { st.redraw?.(); areaMapPins(); gTabPins(); drawGPlan(); opts.refresh?.(); }));
+  node.onclick = e => {
+    const b = e.target.closest('[data-a="trip"]'); if (!b) return;
+    st.trip = inTrip ? st.trip.filter(id => id !== p.id) : [...(st.trip || []), p.id];
+    st.trip = orderTrip(st.data.center, tripOf(st)).map(x => x.id);
+    areaMapPins(); gTabPins(); opts.refresh?.();
+  };
+  return node;
+}
+function areaMapPopup(p) {
+  const st = areaState, h = AM?.markers[p.id]; if (!h) return;
+  const node = placeCard(p, st, { trip: true, refresh: () => areaMapPopup(p) });
+  // keep map drags / wheel from stealing clicks and typing inside the form (Leaflet)
+  if (AM.kind === 'osm') { L.DomEvent.disableClickPropagation(node); L.DomEvent.disableScrollPropagation(node); }
+  AM.popup(h, node);
+}
+
+// ---------- Google Maps tab: a real Google map (when the browser key works here) with the search results as pins.
+// Clicking a pin, or any shop / clinic Google shows on the map, opens the same card with Plan details.
+// Without a working key the tab falls back to Google's embedded map + the "Plan a place from this map" panel.
+let GT = null;
+async function drawGoogleTab() {
+  const st = areaState, box = $('#lwGcanvas'); if (!st?.data || !box) return;
+  if (!CFG.mapsBrowserKey || googleFailed) return gTabFallback();
+  if (GT?.el?.isConnected && GT.data === st.data) return;
+  box.innerHTML = ''; box.hidden = st.mapTab !== 'google';
+  const el = document.createElement('div'); el.className = 'lw-canvas-map'; box.appendChild(el);
+  try {
+    await loadMaps();
+    const { AdvancedMarkerElement } = await google.maps.importLibrary('marker');
+    if (!el.isConnected || googleFailed) return;
+    const c = st.data.center;
+    const map = new google.maps.Map(el, { center: c, zoom: 14, mapId: CFG.mapId || 'DEMO_MAP_ID', gestureHandling: 'greedy',
+      clickableIcons: true, streetViewControl: false, mapTypeControl: true, fullscreenControl: true });
+    const info = new google.maps.InfoWindow();
+    GT = { el, map, info, data: st.data, markers: {}, AdvancedMarkerElement };
+    const open = (p, anchor) => {
+      const node = placeCard(p, st, { trip: st.data.places.includes(p), refresh: () => open(p, anchor) });
+      info.setContent(node);
+      if (anchor) info.open({ map, anchor }); else { info.setPosition({ lat: p.lat, lng: p.lng }); info.open({ map }); }
+    };
+    GT.open = open;
+    // Google's own place icons: show our card instead of Google's
+    map.addListener('click', async e => {
+      if (!e.placeId) return;
+      e.stop();
+      const mine = st.data.places.find(x => x.id === e.placeId);
+      if (mine) return open(mine, GT.markers[mine.id]);
+      const at = e.latLng ? { lat: e.latLng.lat(), lng: e.latLng.lng() } : c;
+      info.setContent('<div class="lw-pop muted">Loading…</div>'); info.setPosition(at); info.open({ map });
+      try { open(await googlePlace(e.placeId, st)); }
+      catch {
+        const node = document.createElement('div'); node.className = 'lw-pop';
+        node.innerHTML = `<span class="muted">Couldn't load this place's details.</span>
+          <a class="btn sm" href="https://www.google.com/maps/search/?api=1&query=${at.lat},${at.lng}&query_place_id=${encodeURIComponent(e.placeId)}" target="_blank" rel="noopener">Open in Google Maps</a>`;
+        info.setContent(node);
+      }
+    });
+    gTabPins(true);
+    st.showTab?.();
+  } catch { gTabFallback(); }
+}
+// a place Google shows on the map (not one of our results) -> the same shape as a search result
+async function googlePlace(placeId, st) {
+  const { Place } = await google.maps.importLibrary('places');
+  const pl = new Place({ id: placeId });
+  await pl.fetchFields({ fields: ['displayName', 'formattedAddress', 'location', 'nationalPhoneNumber', 'rating', 'userRatingCount', 'googleMapsURI', 'primaryTypeDisplayName'] });
+  const lat = pl.location.lat(), lng = pl.location.lng();
+  return { id: placeId, name: pl.displayName || 'Place', categoryName: pl.primaryTypeDisplayName || '', address: pl.formattedAddress || '',
+    phone: pl.nationalPhoneNumber || '', lat, lng, rating: pl.rating, ratingCount: pl.userRatingCount, mapsUrl: pl.googleMapsURI,
+    distanceM: geoDist(st.data.center, { lat, lng }) };
+}
+function gTabPins(fit) {
+  const st = areaState; if (!GT?.el?.isConnected || !st?.data || GT.data !== st.data) return;
+  Object.values(GT.markers).forEach(m => { m.map = null; }); GT.markers = {};
+  const trip = tripOf(st), mk = (pos, html, title, z) => {
+    const d = document.createElement('div'); d.innerHTML = html;
+    return new GT.AdvancedMarkerElement({ map: GT.map, position: { lat: pos.lat, lng: pos.lng }, content: d.firstElementChild, title, zIndex: z });
+  };
+  GT.markers.__start = mk(st.data.center, pinHtml('A', '#111827', true), `Start: ${st.place}`, 99);
+  st.data.places.forEach((p, i) => {
+    const t = trip.indexOf(p);
+    const m = mk(p, pinHtml(t >= 0 ? t + 1 : i + 1, t >= 0 ? '#1d6fb8' : isPlanned(p, st) ? '#16a34a' : catColor(p.category), t >= 0), p.name, t >= 0 ? 50 : 2);
+    m.addListener('click', () => GT.open(p, m));
+    GT.markers[p.id] = m;
+  });
+  if (fit) {
+    const pts = [st.data.center, ...st.data.places];
+    if (pts.length < 2) { GT.map.setCenter(st.data.center); GT.map.setZoom(15); }
+    else { const b = new google.maps.LatLngBounds(); pts.forEach(p => b.extend({ lat: p.lat, lng: p.lng })); GT.map.fitBounds(b, 50); }
+  }
+}
+function gTabFallback() {
+  GT = null;
+  const box = $('#lwGcanvas'); if (box) { box.innerHTML = ''; box.hidden = true; }
+  if (areaState?.mapTab === 'google') { if ($('#lwGmap')) $('#lwGmap').hidden = false; if ($('#lwGPlan')) $('#lwGPlan').hidden = false; drawGPlan(); }
+}
+async function addToPlan(st, items, extra = {}) {
+  const r = await api('POST', '/api/plan/bulk', {
+    planDate: extra.planDate || st.planDate || null,
+    items: items.map(p => ({ placeId: p.id, name: p.name, category: p.categoryName, address: p.address, phone: p.phone,
+      lat: p.lat, lng: p.lng, mapsUrl: p.mapsUrl, rating: p.rating, ratingCount: p.ratingCount, notes: extra.notes || null })),
+  });
+  st.planned ||= new Set(); items.forEach(p => { st.planned.add(p.id); st.planned.add(planKey(p)); st.sel?.delete(p.id); });
+  toast(r.added ? `${r.added} added to Plan to Visit${r.skipped ? ` · ${r.skipped} already there` : ''}` : 'Already in Plan to Visit');
+  await loadPlanRows(st).catch(() => {});
+  return r;
+}
+// Plan to Visit rows by place id and by name+address, so a map place can show its plan details
+async function loadPlanRows(st) {
+  const ps = await api('GET', '/api/plan');
+  st.planned = new Set(ps.flatMap(p => [p.placeId, planKey(p)]).filter(Boolean));
+  st.planRows = new Map();
+  ps.forEach(r => { if (r.placeId) st.planRows.set(r.placeId, r); st.planRows.set(planKey(r), r); });
+  return ps;
+}
+const planRowOf = (p, st) => st.planRows?.get(p.id) || st.planRows?.get(planKey(p)) || null;
+// Plan details for one place: visit date + notes to add it, or status / date / notes when it is already planned.
+// Used in the Plan map pop-up and in the panel under the Google map. onDone() runs after a save.
+function planDetailsForm(p, st, onDone) {
+  const r = planRowOf(p, st), planned = isPlanned(p, st);
+  const node = document.createElement('form'); node.className = 'lw-plan'; node.autocomplete = 'off';
+  const uid = `lwp${Math.random().toString(36).slice(2, 8)}`;
+  const dateVal = r ? (r.planDate || '').slice(0, 10) : (st.planDate || '');
+  node.innerHTML = `
+    <div class="lw-plan-head"><b>Plan details</b>${r ? `<span class="chip ${r.status === 'Visited' ? 'ok' : r.status === 'Skipped' ? '' : 'warn'}">${esc(r.status)}</span>`
+      : planned ? '<span class="nm-saved nm-planned">✓ Planned</span>' : ''}</div>
+    <div class="lw-plan-row">
+      <label for="${uid}d">Visit date</label><input type="date" id="${uid}d" name="d" value="${esc(dateVal)}">
+      ${r ? `<label for="${uid}s">Status</label><select id="${uid}s" name="s">${PLAN_STATUSES.map(s => `<option ${s === r.status ? 'selected' : ''}>${s}</option>`).join('')}</select>` : ''}
+    </div>
+    <label for="${uid}n">Notes</label>
+    <textarea id="${uid}n" name="n" rows="2" maxlength="2000" placeholder="Who to meet, what to bring…">${esc(r?.notes || '')}</textarea>
+    <div class="lw-pop-acts">
+      ${planned && !r ? '<span class="muted">Already in Plan to Visit</span>'
+        : `<button type="submit" class="btn sm primary"><svg class="ic"><use href="#i-cal"/></svg>${r ? 'Save plan' : 'Add to Plan'}</button>`}
+      ${planned ? '<a class="btn sm" href="#/plan">Open plan</a>' : ''}</div>`;
+  node.onsubmit = async e => {
+    e.preventDefault();
+    const b = node.querySelector('[type=submit]'); if (!b) return;
+    const d = node.elements.d.value, n = node.elements.n.value.trim();
+    b.disabled = true;
+    try {
+      if (r) {
+        await api('PATCH', `/api/plan/${r.id}`, { status: node.elements.s.value, notes: n, ...(d ? { planDate: d } : { clearPlanDate: true }) });
+        await loadPlanRows(st); toast('Plan saved');
+      } else await addToPlan(st, [p], { planDate: d || null, notes: n });
+      onDone?.();
+    } catch (err) { toast(err.message, true); b.disabled = false; }
+  };
+  return node;
+}
+const PLAN_STATUSES = ['Planned', 'Visited', 'Skipped'];
+// round trip: from the start, always go to the nearest stop not visited yet, then back to the start
+function orderTrip(start, stops) {
+  const left = [...stops], out = []; let at = start;
+  while (left.length) {
+    let bi = 0; left.forEach((p, i) => { if (geoDist(at, p) < geoDist(at, left[bi])) bi = i; });
+    at = left.splice(bi, 1)[0]; out.push(at);
+  }
+  return out;
+}
+function buildTrip() {
+  const st = areaState; if (!st?.data) return toast('Search first', true);
+  if (!(st.trip || []).length) {
+    const ticked = st.data.places.filter(p => st.sel?.has(p.id));
+    if (!ticked.length) { drawTripBox(true); return; }
+    st.trip = orderTrip(st.data.center, ticked).map(p => p.id);
+  }
+  areaMapPins(); if (AM) AM.fit([st.data.center, ...tripOf(st)]);
+  $('#lwTripBox')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function drawTripBox(hint) {
+  const st = areaState, box = $('#lwTripBox'); if (!box) return;
+  const trip = tripOf(st);
+  if (!trip.length) {
+    box.hidden = !hint;
+    box.innerHTML = hint ? '<span class="muted">Add stops first: click a pin and choose “+ Add to trip”, or tick places in the list below, then press Round trip.</span>' : '';
+    return;
+  }
+  const c = st.data.center, legs = []; let at = c;
+  trip.forEach(p => { legs.push(geoDist(at, p)); at = p; }); legs.push(geoDist(at, c));
+  const total = legs.reduce((a, b) => a + b, 0);
+  const ll = p => `${p.lat},${p.lng}`, shown = trip.slice(0, 9);
+  const gUrl = `https://www.google.com/maps/dir/?api=1&origin=${ll(c)}&destination=${ll(c)}&travelmode=driving&waypoints=${encodeURIComponent(shown.map(ll).join('|'))}`;
+  const notPlanned = trip.filter(p => !isPlanned(p, st));
+  box.hidden = false;
+  box.innerHTML = `<div class="lw-trip-head"><b>Round trip · ${trip.length} stop${trip.length === 1 ? '' : 's'} · about ${km(total)}</b>
+      <span class="muted">straight-line distance, nearest stop first, back to the start</span></div>
+    <ol class="lw-trip-list"><li class="lw-trip-a"><b>A</b> Start: ${esc(st.place)}</li>
+      ${trip.map((p, i) => `<li><b>${i + 1}</b> ${esc(p.name)} <span class="muted">+${km(legs[i])}</span>${isPlanned(p, st) ? ' <span class="nm-saved nm-planned">✓ Planned</span>' : ''}
+        <button type="button" class="lw-x" data-rm="${esc(p.id)}" aria-label="Remove ${esc(p.name)} from trip">×</button></li>`).join('')}
+      <li class="lw-trip-a"><b>A</b> Back to start <span class="muted">+${km(legs[legs.length - 1])}</span></li></ol>
+    ${trip.length > 9 ? '<p class="muted">Google Maps directions take up to 9 stops at a time, so the link opens the first 9.</p>' : ''}
+    <div class="lw-trip-acts">
+      <a class="btn sm primary" href="${gUrl}" target="_blank" rel="noopener"><svg class="ic"><use href="#i-route"/></svg>Start trip in Google Maps</a>
+      <label class="nm-date">Visit on<input type="date" id="lwTripDate" value="${esc(st.planDate || '')}"></label>
+      <button type="button" class="btn sm" id="lwTripPlan" ${notPlanned.length ? '' : 'disabled'}><svg class="ic"><use href="#i-cal"/></svg>Add ${notPlanned.length || ''} to Plan to Visit</button>
+      <button type="button" class="btn sm" id="lwTripClear">Clear trip</button></div>`;
+  box.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => { st.trip = st.trip.filter(id => id !== b.dataset.rm); areaMapPins(); });
+  $('#lwTripDate').onchange = e => { st.planDate = e.target.value; const d = $('#nmPlanDate'); if (d) d.value = st.planDate; };
+  $('#lwTripPlan').onclick = async e => {
+    const b = e.currentTarget; b.disabled = true;
+    try { await addToPlan(st, notPlanned); st.redraw?.(); areaMapPins(); } catch (err) { toast(err.message, true); b.disabled = false; }
+  };
+  $('#lwTripClear').onclick = () => { st.trip = []; AM?.closePopup(); areaMapPins(); };
 }
 
 // ------------------------------------------------------------ plan to visit (places saved from Near Me)
@@ -654,6 +1130,8 @@ function getLocation() {
 }
 let visitPrefill = null;   // set by "Log visit" so the new-visit form opens pre-filled
 const PLAN_ST = ['Planned', 'Visited', 'Skipped'];
+// distance groups on Plan to Visit: [up to km, label]
+const PV_BANDS = [[1, 'Within 1 km'], [3, '1 – 3 km'], [5, '3 – 5 km'], [10, '5 – 10 km'], [20, '10 – 20 km'], [Infinity, 'Over 20 km']];
 const planState = { status: 'Planned', q: '', sel: new Set() };
 async function planView() {
   title('Plan to Visit');
@@ -663,9 +1141,14 @@ async function planView() {
     <div class="pv-tabs" id="pvTabs" role="tablist"></div>
     <div class="card nm-loc pv-loc"><button type="button" class="btn" id="pvLocate"><svg class="ic"><use href="#i-locate"/></svg>Get current location</button>
       <div class="nm-loc-txt" id="pvLocTxt"></div></div>
-    <div class="toolbar pv-tools"><input id="pvQ" class="grow" placeholder="Filter by name, area or category…" value="${esc(st.q)}"></div>
+    <div class="toolbar pv-tools"><input id="pvQ" class="grow" placeholder="Filter by name, area or category…" value="${esc(st.q)}">
+      <div class="pv-mode" role="group" aria-label="View"><button type="button" data-mode="list">List</button><button type="button" data-mode="cards">Cards</button></div></div>
     <div class="nm-bulk" id="pvBulk"></div>
-    <div class="nm-list" id="pvList"></div>`;
+    <div id="pvList"></div>`;
+  try { st.mode ||= localStorage.getItem('pvMode') || 'list'; } catch { st.mode ||= 'list'; }
+  const drawMode = () => $$('[data-mode]').forEach(b => { b.classList.toggle('on', b.dataset.mode === st.mode); b.setAttribute('aria-pressed', b.dataset.mode === st.mode); });
+  $$('[data-mode]').forEach(b => b.onclick = () => { st.mode = b.dataset.mode; try { localStorage.setItem('pvMode', st.mode); } catch { /* ignore */ } drawMode(); draw(); });
+  drawMode();
   const today = CFG.today || isoToday();
   // current location: shared with Near Me, so a location found there is reused here
   st.loc ||= nearState?.loc || null;
@@ -677,7 +1160,7 @@ async function planView() {
     t.className = 'nm-loc-txt' + (st.loc ? (rough ? ' warn' : ' ok') : '');
     t.textContent = !st.loc ? 'Get your location to see how far each place is and sort nearest first.'
       : rough ? `Approximate location only (±${km(st.loc.acc)}). Distances may be off; use your phone with GPS on for accurate results.`
-      : `Location found: ${st.loc.lat.toFixed(5)}, ${st.loc.lng.toFixed(5)} (±${Math.round(st.loc.acc)} m) · sorted nearest first`;
+      : `Location found: ${st.loc.lat.toFixed(5)}, ${st.loc.lng.toFixed(5)} (±${Math.round(st.loc.acc)} m) · grouped by distance, nearest first`;
   };
   showLoc();
   $('#pvLocate').onclick = async () => {
@@ -732,30 +1215,67 @@ async function planView() {
     const q = st.q.toLowerCase();
     rows = list.filter(p => (st.status === 'All' || p.status === st.status) && (!q || `${p.name} ${p.address || ''} ${p.category || ''}`.toLowerCase().includes(q)));
     if (st.loc) rows = rows.map(p => [p, distOf(p) ?? Infinity]).sort((a, b) => a[1] - b[1]).map(x => x[0]);
-    $('#pvList').innerHTML = rows.length ? rows.map(p => {
-      const d = p.planDate ? String(p.planDate).slice(0, 10) : '', late = p.status === 'Planned' && d && d < today, m = distOf(p);
-      return `<article class="nm-card${st.sel.has(p.id) ? ' sel' : ''}">
-        <div class="nm-top"><label class="nm-pickbox" title="Select"><input type="checkbox" data-pick="${p.id}" ${st.sel.has(p.id) ? 'checked' : ''} aria-label="Select ${esc(p.name)}"></label>
-          <div class="nm-main"><b>${esc(p.name)}</b>
-          <div class="nm-meta">${p.category ? `<span class="nm-cat" style="--c:${hashColor(p.category)}">${esc(p.category)}</span>` : ''}
-            ${m != null ? `<span class="pv-dist">${km(m)} away</span>` : ''}
-            <span class="chip ${p.status === 'Visited' ? 'ok' : p.status === 'Skipped' ? '' : late ? 'overdue' : 'warn'}">${esc(p.status)}${d ? ` · ${fmtDate(d)}` : ''}${late ? ' · Overdue' : ''}</span>
-            ${p.rating ? `<span>★ ${Number(p.rating).toFixed(1)}${p.ratingCount ? ` (${p.ratingCount})` : ''}</span>` : ''}</div></div></div>
-        <div class="nm-addr">${esc(p.address) || '<span class="muted">Address not listed</span>'}</div>
-        ${p.phone ? `<div class="nm-phone"><a href="tel:${tel(p)}">${esc(p.phone)}</a></div>` : ''}
-        <label class="pv-date">Visit on<input type="date" data-date="${p.id}" value="${esc(d)}"></label>
-        <div class="nm-acts">${p.phone ? `<a class="btn sm" href="tel:${tel(p)}">Call</a>` : ''}
+    // with a location, group into distance bands from where the user is now
+    const groups = [];
+    if (st.loc) {
+      const band = m => m == null ? 'No map location' : PV_BANDS.find(b => m <= b[0] * 1000)[1];
+      rows.forEach(p => { const k = band(distOf(p)), g = groups.find(x => x.label === k); g ? g.items.push(p) : groups.push({ label: k, items: [p] }); });
+    } else groups.push({ label: '', items: rows });
+    const meta = p => {
+      const d = p.planDate ? String(p.planDate).slice(0, 10) : '', late = p.status === 'Planned' && d && d < today;
+      return { d, m: distOf(p), chip: `<span class="chip ${p.status === 'Visited' ? 'ok' : p.status === 'Skipped' ? '' : late ? 'overdue' : 'warn'}">${esc(p.status)}${d ? ` · ${fmtDate(d)}` : ''}${late ? ' · Overdue' : ''}</span>` };
+    };
+    const pick = p => `<input type="checkbox" data-pick="${p.id}" ${st.sel.has(p.id) ? 'checked' : ''} aria-label="Select ${esc(p.name)}">`;
+    const acts = p => `${p.phone ? `<a class="btn sm" href="tel:${tel(p)}">Call</a>` : ''}
           <a class="btn sm primary" href="${dir(p)}" target="_blank" rel="noopener">Directions</a>
           ${p.status === 'Visited' && p.visitId ? `<a class="btn sm" href="#/visit/${p.visitId}">View visit</a>` : `<button type="button" class="btn sm" data-log="${p.id}">Log visit</button>`}
           ${p.status === 'Planned' ? `<button type="button" class="btn sm" data-st="${p.id}" data-to="Visited">Mark visited</button>`
             : `<button type="button" class="btn sm" data-st="${p.id}" data-to="Planned">Back to planned</button>`}
-          <button type="button" class="btn sm danger" data-del="${p.id}">Remove</button></div>
-      </article>`;
-    }).join('') : `<div class="card empty" style="grid-column:1/-1">${list.length ? 'No places here.' : 'Nothing planned yet. Open <a href="#/near">Near Me</a>, tick places and choose “Add to Plan to Visit”.'}</div>`;
+          <button type="button" class="btn sm danger" data-del="${p.id}">Remove</button>`;
+    let n = 0;
+    const listRow = p => { const { d, m, chip } = meta(p); n++;
+      return `<tr class="pv-item${st.sel.has(p.id) ? ' sel' : ''}">
+        <td class="pv-ck">${pick(p)}</td>
+        <td data-l="Place"><div class="pv-name"><span class="pv-no">${n}</span><b>${esc(p.name)}</b></div>
+          <div class="nm-meta">${p.category ? `<span class="nm-cat" style="--c:${hashColor(p.category)}">${esc(p.category)}</span>` : ''}${p.rating ? `<span>★ ${Number(p.rating).toFixed(1)}</span>` : ''}</div>
+          <div class="pv-addr">${esc(p.address) || '<span class="muted">Address not listed</span>'}</div></td>
+        <td data-l="Distance" class="pv-dist">${m != null ? km(m) : '<span class="muted">—</span>'}</td>
+        <td data-l="Phone">${p.phone ? `<a href="tel:${tel(p)}">${esc(p.phone)}</a>` : '<span class="muted">—</span>'}</td>
+        <td data-l="Status">${chip}<input type="date" class="pv-dt" data-date="${p.id}" value="${esc(d)}" aria-label="Visit on"></td>
+        <td class="actions"><div class="row-actions">${acts(p)}</div></td></tr>`; };
+    const card = p => { const { d, m, chip } = meta(p);
+      return `<article class="nm-card pv-item${st.sel.has(p.id) ? ' sel' : ''}">
+        <div class="nm-top"><label class="nm-pickbox" title="Select">${pick(p)}</label>
+          <div class="nm-main"><b>${esc(p.name)}</b>
+          <div class="nm-meta">${p.category ? `<span class="nm-cat" style="--c:${hashColor(p.category)}">${esc(p.category)}</span>` : ''}
+            ${m != null ? `<span class="pv-dist">${km(m)} away</span>` : ''}
+            ${chip}
+            ${p.rating ? `<span>★ ${Number(p.rating).toFixed(1)}${p.ratingCount ? ` (${p.ratingCount})` : ''}</span>` : ''}</div></div></div>
+        <div class="nm-addr">${esc(p.address) || '<span class="muted">Address not listed</span>'}</div>
+        ${p.phone ? `<div class="nm-phone"><a href="tel:${tel(p)}">${esc(p.phone)}</a></div>` : ''}
+        <label class="pv-date">Visit on<input type="date" data-date="${p.id}" value="${esc(d)}"></label>
+        <div class="nm-acts">${acts(p)}</div>
+      </article>`; };
+    const head = (g, i) => {
+      if (!g.label) return '';
+      const on = g.items.filter(p => st.sel.has(p.id)).length;
+      return `<div class="pv-ghead"><label><input type="checkbox" data-grp="${i}" ${on && on === g.items.length ? 'checked' : ''} aria-label="Select all in ${esc(g.label)}"><b>${esc(g.label)}</b></label><span class="muted">${g.items.length} place${g.items.length === 1 ? '' : 's'}</span></div>`;
+    };
+    $('#pvList').innerHTML = rows.length ? groups.map((g, i) => `<section class="pv-group">${head(g, i)}${st.mode === 'list'
+        ? `<div class="card table-wrap pv-table" style="padding:0"><table class="list stack"><thead><tr><th class="pv-ck"></th><th>Place</th><th>Distance</th><th>Phone</th><th>Status · Visit on</th><th></th></tr></thead><tbody>${g.items.map(listRow).join('')}</tbody></table></div>`
+        : `<div class="nm-list">${g.items.map(card).join('')}</div>`}</section>`).join('')
+      : `<div class="card empty">${list.length ? 'No places here.' : 'Nothing planned yet. Open <a href="#/near">Near Me</a>, tick places and choose “Add to Plan to Visit”.'}</div>`;
     const L = $('#pvList'), byId = id => list.find(p => p.id === Number(id));
     $$('[data-pick]', L).forEach(c => c.onchange = () => {
       const id = Number(c.dataset.pick); c.checked ? st.sel.add(id) : st.sel.delete(id);
-      c.closest('.nm-card').classList.toggle('sel', c.checked); drawBulk();
+      c.closest('.pv-item').classList.toggle('sel', c.checked); drawBulk();
+      const sec = c.closest('.pv-group'), gb = sec?.querySelector('[data-grp]');
+      if (gb) { const g = groups[gb.dataset.grp], on = g.items.filter(p => st.sel.has(p.id)).length; gb.checked = on === g.items.length; gb.indeterminate = on > 0 && on < g.items.length; }
+    });
+    $$('[data-grp]', L).forEach(gb => {
+      const g = groups[gb.dataset.grp], on = g.items.filter(p => st.sel.has(p.id)).length;
+      gb.indeterminate = on > 0 && on < g.items.length;
+      gb.onchange = () => { g.items.forEach(p => gb.checked ? st.sel.add(p.id) : st.sel.delete(p.id)); draw(); };
     });
     $$('[data-date]', L).forEach(i => i.onchange = async () => {
       try { await api('PATCH', `/api/plan/${i.dataset.date}`, i.value ? { planDate: i.value } : { clearPlanDate: true }); toast('Date saved'); reload(); }
@@ -875,6 +1395,7 @@ async function drawRoute() {
 let googleFailed = false;
 window.gm_authFailure = () => {
   googleFailed = true;
+  if ($('#lwCanvas') && areaState?.data) { drawAreaMap(true); gTabFallback(); }
   const old = $('#map');
   if (old && routeState?.data) {
     const fresh = document.createElement('div'); fresh.id = 'map'; old.replaceWith(fresh);
@@ -913,7 +1434,7 @@ function decodePolyline(str) {
 async function drawLeaflet(data) {
   try { await loadLeaflet(); } catch (e) { $('#map').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
   const map = L.map($('#map'), { zoomControl: true });
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, referrerPolicy: 'strict-origin-when-cross-origin', attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
   const line = L.polyline(decodePolyline(data.polyline), { color: '#1d6fb8', weight: 5, opacity: .9 }).addTo(map);
   const fit = () => map.fitBounds(line.getBounds(), { padding: [30, 30] }); fit();
   const pin = (txt, bg, size = 26) => L.divIcon({ className: '', iconSize: [size, size], iconAnchor: [size / 2, size / 2],
