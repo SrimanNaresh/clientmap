@@ -212,6 +212,10 @@ SCHEMA = [
     "IF COL_LENGTH('dbo.Invoices','BillingType') IS NULL ALTER TABLE dbo.Invoices ADD BillingType NVARCHAR(30) NULL",
     "IF COL_LENGTH('dbo.Invoices','DiscountType') IS NULL ALTER TABLE dbo.Invoices ADD DiscountType NVARCHAR(10) NULL",
     "IF COL_LENGTH('dbo.Invoices','DiscountValue') IS NULL ALTER TABLE dbo.Invoices ADD DiscountValue DECIMAL(14,2) NULL",
+    # payment taken against the invoice: Cash / UPI, how much, UPI reference
+    "IF COL_LENGTH('dbo.Invoices','PaymentMode') IS NULL ALTER TABLE dbo.Invoices ADD PaymentMode NVARCHAR(10) NULL",
+    "IF COL_LENGTH('dbo.Invoices','PaidAmount') IS NULL ALTER TABLE dbo.Invoices ADD PaidAmount DECIMAL(14,2) NULL",
+    "IF COL_LENGTH('dbo.Invoices','PaymentRef') IS NULL ALTER TABLE dbo.Invoices ADD PaymentRef NVARCHAR(100) NULL",
     """IF OBJECT_ID('dbo.Durations') IS NULL CREATE TABLE dbo.Durations(
         Id INT IDENTITY PRIMARY KEY,
         UserId INT NOT NULL REFERENCES dbo.Users(Id),
@@ -252,6 +256,23 @@ SCHEMA = [
         CREATE INDEX IX_PlanVisits_User ON dbo.PlanVisits(UserId, Status)""",
     """IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='IX_Visits_User')
         CREATE INDEX IX_Visits_User ON dbo.Visits(UserId, IsDeleted, VisitDate)""",
+    # every payment received for an invoice; Source 'Invoice' = the one taken in the invoice wizard
+    """IF OBJECT_ID('dbo.InvoicePayments') IS NULL CREATE TABLE dbo.InvoicePayments(
+        Id INT IDENTITY PRIMARY KEY,
+        InvoiceId INT NOT NULL REFERENCES dbo.Invoices(Id) ON DELETE CASCADE,
+        PayDate DATE NOT NULL,
+        Mode NVARCHAR(10) NOT NULL,
+        Amount DECIMAL(14,2) NOT NULL,
+        Ref NVARCHAR(100) NULL,
+        Note NVARCHAR(300) NULL,
+        Source NVARCHAR(10) NOT NULL DEFAULT 'Payment',
+        CreatedAt DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME())""",
+    """IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name='IX_InvoicePayments_Invoice')
+        CREATE INDEX IX_InvoicePayments_Invoice ON dbo.InvoicePayments(InvoiceId)""",
+    # invoices paid before the payments table existed: carry their paid amount over once
+    """INSERT INTO dbo.InvoicePayments(InvoiceId,PayDate,Mode,Amount,Ref,Source)
+        SELECT v.Id, v.BillDate, ISNULL(v.PaymentMode,'Cash'), v.PaidAmount, v.PaymentRef, 'Invoice' FROM dbo.Invoices v
+        WHERE v.PaidAmount > 0 AND NOT EXISTS (SELECT 1 FROM dbo.InvoicePayments p WHERE p.InvoiceId = v.Id)""",
 ]
 
 

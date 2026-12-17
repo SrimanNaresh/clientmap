@@ -27,6 +27,7 @@
     { group: 'Invoice', items: [
       { key: 'invoice', label: 'Invoice', to: '#/invoice' },
       { key: 'invoices', label: 'Saved Invoices', to: '#/invoices' },
+      { key: 'payments', label: 'Payments', to: '#/payments' },
     ] },
     { group: 'Tools', items: [{ key: 'voice', label: 'Voice to Text', to: '#/voice' }] },
     { group: 'Settings', items: [{ key: 'password', label: 'Change Password', to: '#/password' }] },
@@ -38,7 +39,7 @@
     Dashboard: 'i-dash', Master: 'i-box', 'Field Work': 'i-compass', Invoice: 'i-receipt', Tools: 'i-mic', Settings: 'i-settings',
     Outreach: 'i-send', 'Visit Details': 'i-clip',
     dashboard: 'i-dash', projects: 'i-box', customers: 'i-users', packages: 'i-grid', share: 'i-share', route: 'i-route', near: 'i-locate', area: 'i-pin', plan: 'i-clip',
-    visits: 'i-pin', followups: 'i-cal', invoice: 'i-file', invoices: 'i-archive', password: 'i-key', voice: 'i-mic',
+    visits: 'i-pin', followups: 'i-cal', invoice: 'i-file', invoices: 'i-archive', payments: 'i-wallet', password: 'i-key', voice: 'i-mic',
   };
   const CARD_GRADS = ['g-blue', 'g-teal', 'g-violet', 'g-amber', 'g-rose', 'g-sky', 'g-emerald'];
 

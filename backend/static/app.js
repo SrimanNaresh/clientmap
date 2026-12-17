@@ -122,7 +122,7 @@ const closeDrawer = () => NAV.close();
 
 const ROUTES = {
   '': dashboard, projects, customers, packages, share, route: routeView, near: nearView, area: areaView, plan: planView, visits, visit: visitForm,
-  followups, invoice: invoiceView, invoices, password: passwordView, voice: voiceView,
+  followups, invoice: invoiceView, invoices, payments: paymentsView, password: passwordView, voice: voiceView,
 };
 async function router() {
   if ($('#shell').hidden) return;
@@ -1974,10 +1974,19 @@ function letterheadHTML(inv) {
     <tbody>${lines.length ? lines.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.name)}</td>${parts.map(([k]) => `<td class="r">${money(r[k] || 0)}</td>`).join('')}<td class="r">${money(r.amount)}</td><td class="r">${money(r.discount)}</td><td class="r">${money(r.tax)}</td><td class="r">${money(r.final)}</td><td class="r">${money(r.amc)}</td></tr>`).join('')
       : `<tr><td colspan="${7 + parts.length}" style="text-align:center;color:#888">No packages selected</td></tr>`}</tbody>
     <tfoot><tr><td></td><td>Total</td>${parts.map(([k]) => `<td class="r">${money(lines.reduce((a, r) => a + (Number(r[k]) || 0), 0))}</td>`).join('')}<td class="r">${money(t.amount)}</td><td class="r">${money(t.discount)}</td><td class="r">${money(t.tax)}</td><td class="r">${money(t.final)}</td><td class="r">${money(t.amc)}</td></tr></tfoot></table>
-    <div class="lh-sum"><div><span>Sub total</span><b>₹ ${money(t.amount)}</b></div>${t.discount ? `<div><span>Discount${discLabel}</span><b>− ₹ ${money(t.discount)}</b></div>` : ''}${t.tax ? `<div><span>Tax</span><b>₹ ${money(t.tax)}</b></div>` : ''}<div class="g"><span>Amount payable</span><b>₹ ${money(t.final)}</b></div></div>
+    <div class="lh-sum"><div><span>Sub total</span><b>₹ ${money(t.amount)}</b></div>${t.discount ? `<div><span>Discount${discLabel}</span><b>− ₹ ${money(t.discount)}</b></div>` : ''}${t.tax ? `<div><span>Tax</span><b>₹ ${money(t.tax)}</b></div>` : ''}<div class="g"><span>Amount payable</span><b>₹ ${money(t.final)}</b></div>${payRows(inv, t)}</div>
     <div class="lh-spacer"></div>
     <div class="lh-foot">${esc(COMPANY.site)}</div>
   </div>`;
+}
+// Payment taken against an invoice: Cash / UPI, amount paid (never above the payable) and the balance left.
+const PAY_MODES = ['Cash', 'UPI'];
+const payOf = (inv, t) => { const paid = Math.min(r2((Number(inv.pay?.paid) || 0) + (Number(inv.pay?.later) || 0)), r2(t.final)); return { paid, balance: r2(t.final - paid) }; };
+function payRows(inv, t) {
+  const { paid, balance } = payOf(inv, t);
+  if (!paid) return '';
+  const how = [inv.pay.mode, inv.pay.mode === 'UPI' && inv.pay.ref ? `Ref ${inv.pay.ref}` : ''].filter(Boolean).join(' · ');
+  return `<div class="p"><span>Paid${how ? ` (${esc(how)})` : ''}</span><b>₹ ${money(paid)}</b></div><div class="bal"><span>Balance due</span><b>₹ ${money(balance)}</b></div>`;
 }
 function printLetterhead(inv) {
   let root = $('#printRoot');
@@ -1999,7 +2008,7 @@ async function invoiceView(id, action) {
   const blank = () => {
     const today = CFG.today || isoToday();
     return { id: null, step: 1, clinic: null, billDate: today, edition: 'Web', billingType: 'Yearly', startDate: today,
-      endDate: endAfterMonths(today, 12), disc: { type: 'amount', value: 0 }, sel: [] };
+      endDate: endAfterMonths(today, 12), disc: { type: 'amount', value: 0 }, pay: { mode: 'Cash', paid: 0, ref: '' }, sel: [] };
   };
   if (id) {
     const s = await api('GET', `/api/invoices/${id}`);
@@ -2010,6 +2019,12 @@ async function invoiceView(id, action) {
       id: s.id, step: action === 'print' ? 3 : (INV && INV.id === s.id && INV.step) || 1, clinic: { id: s.clinicId, name: s.clinicName, address: s.clinicAddress, mobile: s.clinicMobile },
       billDate: iso(s.billDate), edition: EDITIONS.includes(ed) ? ed : 'Web', billingType: s.billingType || it0.billingType || 'One time',
       startDate: iso(s.startDate), endDate: iso(s.endDate),
+      pay: (() => {
+        const ps = s.payments || [], first = ps.filter(p => p.source === 'Invoice');
+        const sum = a => r2(a.reduce((x, p) => x + Number(p.amount || 0), 0));
+        return { mode: PAY_MODES.includes(s.paymentMode) ? s.paymentMode : 'Cash', ref: s.paymentRef || '',
+          paid: s.payments ? sum(first) : Number(s.paidAmount) || 0, later: s.payments ? sum(ps.filter(p => p.source !== 'Invoice')) : 0 };
+      })(),
       disc: s.discountType ? { type: s.discountType, value: Number(s.discountValue) || 0 }
         : { type: 'amount', value: r2(s.items.reduce((a, x) => a + Number(x.discount || 0), 0)) },
       sel: s.items.map(x => {
@@ -2022,6 +2037,7 @@ async function invoiceView(id, action) {
   } else if (!INV || INV.id) INV = blank();
   else INV.sel = INV.sel.filter(x => x.pkgId == null || pkgs.some(p => p.id === x.pkgId));   // drop packages deleted since
   const inv = INV;
+  inv.pay = inv.pay || { mode: 'Cash', paid: 0, ref: '' };
   title(inv.id ? `Edit invoice #${inv.id}` : 'New invoice');
   const STEPS = ['Customer & details', 'Packages', 'Preview & save'];
 
@@ -2063,7 +2079,7 @@ async function invoiceView(id, action) {
   const footTotals = () => {
     const t = invTotals(invLines(inv));
     $('#iwTot').innerHTML = inv.sel.length
-      ? `<span>${inv.sel.length} package${inv.sel.length > 1 ? 's' : ''}</span><span>Discount <b>₹${n0(t.discount)}</b></span><span>Payable <b class="iw-pay">₹${money(t.final)}</b></span><span>AMC / yr <b>₹${n0(t.amc)}</b></span>`
+      ? `<span>${inv.sel.length} package${inv.sel.length > 1 ? 's' : ''}</span><span>Discount <b>₹${n0(t.discount)}</b></span><span>Payable <b class="iw-pay">₹${money(t.final)}</b></span><span>AMC / yr <b>₹${n0(t.amc)}</b></span>${payOf(inv, t).paid ? `<span>Paid <b>₹${n0(payOf(inv, t).paid)}</b></span><span>Balance <b>₹${n0(payOf(inv, t).balance)}</b></span>` : ''}`
       : '<span class="muted">No packages selected yet</span>';
   };
   const check = step => {
@@ -2219,6 +2235,16 @@ async function invoiceView(id, action) {
         </div>
         <p class="iw-hint muted" id="dHint">Up to ${MAX_DISC_PCT}% of the sub total.</p>
         <div class="iw-sum" id="sumBox"></div>
+        <div class="iw-paybox">
+          <div class="iw-payhead"><b>Payment</b>
+            <div class="iw-seg sm" id="pmSeg">${PAY_MODES.map(m => `<button type="button" data-pm="${m}" class="${inv.pay.mode === m ? 'on' : ''}">${m}</button>`).join('')}</div></div>
+          <label class="iw-payrow"><span>Amount paid ₹</span>
+            <span class="iw-payin"><input id="pAmt" type="number" min="0" step="0.01" inputmode="decimal" value="${inv.pay.paid || ''}" placeholder="0" aria-label="Amount paid">
+            <button type="button" class="btn sm" id="pFull" title="Paid in full">Full</button></span></label>
+          <label class="iw-payrow" id="pRefRow" ${inv.pay.mode === 'UPI' ? '' : 'hidden'}><span>UPI ref / Txn ID</span>
+            <input id="pRef" type="text" maxlength="100" value="${esc(inv.pay.ref || '')}" placeholder="Optional" aria-label="UPI reference"></label>
+          <div class="iw-paysum"><div class="iw-paylater" id="pLater" hidden></div><div class="iw-paypaid" id="pPaid"></div><div class="iw-paybal" id="pBal"></div></div>
+        </div>
       </section></div>`;
     const isSel = p => inv.sel.some(x => x.pkgId === p.id);
     const drawList = () => {
@@ -2247,8 +2273,28 @@ async function invoiceView(id, action) {
         <div><span>Tax</span><b>₹ ${money(t.tax)}</b></div>
         <div class="g"><span>Amount payable</span><b>₹ ${money(t.final)}</b></div>
         <div class="a"><span>AMC / Cloud per year</span><b>₹ ${money(t.amc)}</b></div>`;
+      drawPay(t);
       footTotals();
     };
+    // paid never above the payable; balance shown under it
+    const drawPay = (t = invTotals(invLines(inv))) => {
+      const el = $('#pAmt'), max = r2(t.final), later = Number(inv.pay.later) || 0, room = Math.max(0, r2(max - later));
+      el.max = room;
+      if ((Number(inv.pay.paid) || 0) > room) { inv.pay.paid = room; el.value = room || ''; }
+      $('#pLater').hidden = !later;
+      $('#pLater').innerHTML = `<span>Received later (Payments)</span><b>₹ ${money(later)}</b>`;
+      const { paid, balance } = payOf(inv, t);
+      $('#pBal').className = `iw-paybal ${!max ? '' : balance <= 0 ? 'ok' : paid ? 'part' : 'due'}`;
+      $('#pBal').innerHTML = `<span>${!max ? 'Balance' : balance <= 0 ? 'Paid in full' : paid ? 'Balance due' : 'Not paid yet'}</span><b>₹ ${money(balance)}</b>`;
+      $('#pPaid').innerHTML = `<span>Paid${paid ? ` (${esc(inv.pay.mode)})` : ''}</span><b>₹ ${money(paid)}</b>`;
+    };
+    $$('#pmSeg button').forEach(b => b.onclick = () => {
+      inv.pay.mode = b.dataset.pm; $$('#pmSeg button').forEach(x => x.classList.toggle('on', x === b));
+      $('#pRefRow').hidden = inv.pay.mode !== 'UPI'; drawPay(); footTotals();
+    });
+    $('#pAmt').oninput = e => { let v = e.target.value === '' ? 0 : Number(e.target.value); if (!(v >= 0)) v = 0; inv.pay.paid = v; drawPay(); footTotals(); };
+    $('#pFull').onclick = () => { const t = invTotals(invLines(inv)); inv.pay.paid = Math.max(0, r2(t.final - (Number(inv.pay.later) || 0))); $('#pAmt').value = inv.pay.paid || ''; drawPay(t); footTotals(); };
+    $('#pRef').oninput = e => { inv.pay.ref = e.target.value; };
     const toggle = (p, on) => {
       if (on && !isSel(p)) inv.sel.push(selItem(p, inv.edition));
       if (!on) inv.sel = inv.sel.filter(x => x.pkgId !== p.id);
@@ -2277,6 +2323,7 @@ async function invoiceView(id, action) {
       $('#sumBox').children[1].lastElementChild.textContent = `− ₹ ${money(t2.discount)}`;
       $('#sumBox').children[2].lastElementChild.textContent = `₹ ${money(t2.tax)}`;
       $('#sumBox .a b').textContent = `₹ ${money(t2.amc)}`;
+      drawPay(t2);
       footTotals();
     };
     $('#selTbl').onclick = e => { const b = e.target.closest('[data-rm]'); if (!b) return; inv.sel.splice(b.dataset.rm, 1); drawList(); drawSel(); };
@@ -2322,6 +2369,9 @@ async function invoiceView(id, action) {
           <div><span>Tax</span><b>₹ ${money(t.tax)}</b></div>
           <div class="g"><span>Amount payable</span><b>₹ ${money(t.final)}</b></div>
           <div class="a"><span>AMC / Cloud per year</span><b>₹ ${money(t.amc)}</b></div>
+          <div class="pm"><span>Payment</span><b>${payOf(inv, t).paid ? `${esc(inv.pay.mode)}${inv.pay.mode === 'UPI' && inv.pay.ref ? ` · ${esc(inv.pay.ref)}` : ''}` : 'Not paid yet'}</b></div>
+          ${payOf(inv, t).paid ? `<div><span>Paid</span><b>₹ ${money(payOf(inv, t).paid)}</b></div>` : ''}
+          <div class="g2"><span>Balance due</span><b>₹ ${money(payOf(inv, t).balance)}</b></div>
         </div>
         <div class="iw-acts"><button type="button" class="btn" id="print">&#128424; Print / Save as PDF</button></div>
       </section></div>`;
@@ -2336,6 +2386,7 @@ async function invoiceView(id, action) {
       clinicId: inv.clinic.id || null, clinicName: inv.clinic.name, clinicAddress: inv.clinic.address || '', clinicMobile: inv.clinic.mobile || '',
       billDate: inv.billDate, startDate: inv.startDate || null, endDate: inv.endDate || null, edition: inv.edition, billingType: inv.billingType,
       discountType: inv.disc.type, discountValue: Number(inv.disc.value) || 0,
+      paymentMode: inv.pay.mode, paidAmount: Math.max(0, r2(payOf(inv, invTotals(lines)).paid - (Number(inv.pay.later) || 0))), paymentRef: inv.pay.mode === 'UPI' ? (inv.pay.ref || '').trim() : '',
       items: lines.map(r => ({ packageName: r.name || 'Package', edition: inv.edition, billingType: inv.billingType, amount: r.amount, discount: r.discount,
         taxPercent: Number(r.taxPercent) || 0, amcAmount: r.amc,
         productAmount: r2(r.product || 0),
@@ -2363,11 +2414,11 @@ async function invoices() {
   const draw = () => {
     const q = $('#q').value.toLowerCase();
     const rows = list.filter(i => !q || i.clinicName.toLowerCase().includes(q));
-    $('#tbl').innerHTML = rows.length ? `<table class="list stack"><thead><tr><th>Date</th><th>Clinic</th><th>Packages</th><th style="text-align:right">Final ₹</th><th style="text-align:right">AMC ₹</th><th></th></tr></thead><tbody>
+    $('#tbl').innerHTML = rows.length ? `<table class="list stack"><thead><tr><th>Date</th><th>Clinic</th><th>Packages</th><th style="text-align:right">Final ₹</th><th style="text-align:right">Balance ₹</th><th style="text-align:right">AMC ₹</th><th></th></tr></thead><tbody>
       ${rows.map(i => `<tr><td data-l="Date">${fmtDate(i.billDate)}</td><td data-l="Clinic"><b>${esc(i.clinicName)}</b>${i.clinicMobile ? `<div class="muted" style="font-size:.82rem">${esc(i.clinicMobile)}</div>` : ''}</td>
       <td data-l="Packages">${(i.packages || []).map(p => `<span class="chip">${esc(p)}</span>`).join(' ')}</td>
-      <td data-l="Final ₹" style="text-align:right">${money(i.totalFinal)}</td><td data-l="AMC ₹" style="text-align:right">${money(i.totalAmc)}</td>
-      <td class="actions"><div class="row-actions"><a class="btn sm" href="#/invoice/${i.id}">Edit</a><a class="btn sm" href="#/invoice/${i.id}/print">Print</a><button class="btn sm danger" data-del="${i.id}">Delete</button></div></td></tr>`).join('')}
+      <td data-l="Final ₹" style="text-align:right">${money(i.totalFinal)}</td><td data-l="Balance ₹" style="text-align:right">${payState(i).bal > 0 ? money(payState(i).bal) : '<span class="chip ok">Paid</span>'}</td><td data-l="AMC ₹" style="text-align:right">${money(i.totalAmc)}</td>
+      <td class="actions"><div class="row-actions"><a class="btn sm" href="#/invoice/${i.id}">Edit</a><a class="btn sm" href="#/invoice/${i.id}/print">Print</a><a class="btn sm" href="#/payments/${i.id}">Payments</a><button class="btn sm danger" data-del="${i.id}">Delete</button></div></td></tr>`).join('')}
     </tbody></table>` : '<div class="empty">No saved invoices.</div>';
     $$('[data-del]').forEach(b => b.onclick = async () => {
       const i = list.find(x => x.id == b.dataset.del);
@@ -2376,6 +2427,110 @@ async function invoices() {
     });
   };
   $('#q').oninput = draw; draw();
+}
+
+// ------------------------------------------------------------ payments
+const payState = i => {
+  const fin = r2(i.totalFinal), paid = r2(i.paidAmount), bal = Math.max(0, r2(fin - paid));
+  return { fin, paid, bal, key: !fin || bal <= 0 ? 'paid' : paid > 0 ? 'part' : 'due' };
+};
+const PAY_STATUS = { due: 'Not paid', part: 'Part paid', paid: 'Paid' };
+let PAY_FILTER = 'open';
+async function paymentsView(id) {
+  title('Payments');
+  let list = await api('GET', '/api/invoices'), cur = null, mode = 'Cash';
+  view.innerHTML = `<div class="toolbar"><h2 class="grow" style="margin:0">Payments</h2>
+      <input id="pyQ" placeholder="Search clinic or invoice no…" style="max-width:260px"></div>
+    <div class="py-stats" id="pyStats"></div>
+    <div class="py-wrap"><section class="card py-list"><div class="py-filter" id="pyF"></div><div class="py-rows" id="pyRows"></div></section>
+      <section class="card py-detail" id="pyDet"></section></div>`;
+  const stats = () => {
+    const s = list.reduce((a, i) => { const p = payState(i); a.f += p.fin; a.p += p.paid; a.b += p.bal; if (p.bal > 0) a.n++; return a; }, { f: 0, p: 0, b: 0, n: 0 });
+    $('#pyStats').innerHTML = `<div class="py-stat"><span>Total billed</span><b>₹ ${money(s.f)}</b><small>${list.length} invoice${list.length === 1 ? '' : 's'}</small></div>
+      <div class="py-stat ok"><span>Received</span><b>₹ ${money(s.p)}</b><small>${s.f ? Math.round(s.p / s.f * 100) : 0}% collected</small></div>
+      <div class="py-stat due"><span>Balance due</span><b>₹ ${money(s.b)}</b><small>${s.n} invoice${s.n === 1 ? '' : 's'} to collect</small></div>`;
+  };
+  const drawList = () => {
+    const q = $('#pyQ').value.trim().toLowerCase();
+    const cnt = { open: 0, due: 0, part: 0, paid: 0, all: list.length };
+    list.forEach(i => { const k = payState(i).key; cnt[k]++; if (k !== 'paid') cnt.open++; });
+    $('#pyF').innerHTML = [['open', 'To collect'], ['due', 'Not paid'], ['part', 'Part paid'], ['paid', 'Paid'], ['all', 'All']]
+      .map(([k, l]) => `<button type="button" data-f="${k}" class="${PAY_FILTER === k ? 'on' : ''}">${l} <i>${cnt[k]}</i></button>`).join('');
+    $$('#pyF button').forEach(b => b.onclick = () => { PAY_FILTER = b.dataset.f; drawList(); });
+    const rows = list.filter(i => {
+      const k = payState(i).key;
+      if (PAY_FILTER === 'open' ? k === 'paid' : PAY_FILTER !== 'all' && k !== PAY_FILTER) return false;
+      return !q || i.clinicName.toLowerCase().includes(q) || String(i.id) === q.replace(/^#/, '');
+    });
+    $('#pyRows').innerHTML = rows.length ? rows.map(i => {
+      const p = payState(i), pct = p.fin ? Math.min(100, Math.round(p.paid / p.fin * 100)) : 100;
+      return `<button type="button" class="py-row ${cur?.id === i.id ? 'on' : ''}" data-id="${i.id}">
+        <div class="py-r1"><b>${esc(i.clinicName)}</b><span class="py-badge ${p.key}">${PAY_STATUS[p.key]}</span></div>
+        <div class="py-r2"><span>#${i.id} · ${fmtDate(i.billDate)}</span><span>₹ ${money(p.fin)}</span></div>
+        <div class="py-bar"><i style="width:${pct}%"></i></div>
+        <div class="py-r3"><span>Paid ₹ ${money(p.paid)}</span><span class="${p.bal > 0 ? 'b' : ''}">${p.bal > 0 ? `Balance ₹ ${money(p.bal)}` : 'Fully paid'}</span></div></button>`;
+    }).join('') : `<div class="empty">${list.length ? 'No invoices in this list.' : 'No saved invoices yet.'}</div>`;
+    $$('#pyRows .py-row').forEach(b => b.onclick = () => { history.replaceState(null, '', `#/payments/${b.dataset.id}`); open(Number(b.dataset.id)); });
+  };
+  const drawDet = () => {
+    const d = $('#pyDet');
+    if (!cur) { d.innerHTML = '<div class="empty py-pick">Choose an invoice on the left to see its payments and record a new one.</div>'; return; }
+    const p = payState(cur), ps = cur.payments || [];
+    d.innerHTML = `<div class="py-head"><div><h3>${esc(cur.clinicName)}</h3><div class="muted">Invoice #${cur.id} · ${fmtDate(cur.billDate)}${cur.clinicMobile ? ` · ${esc(cur.clinicMobile)}` : ''}</div></div>
+        <div class="row-actions"><a class="btn sm" href="#/invoice/${cur.id}">Open invoice</a><a class="btn sm" href="#/invoice/${cur.id}/print">Print</a></div></div>
+      <div class="py-sum"><div><span>Payable</span><b>₹ ${money(p.fin)}</b></div><div class="ok"><span>Paid</span><b>₹ ${money(p.paid)}</b></div>
+        <div class="${p.key}"><span>${p.bal > 0 ? 'Balance due' : 'Paid in full'}</span><b>₹ ${money(p.bal)}</b></div></div>
+      <h4 class="py-h">Payment history</h4>
+      ${ps.length ? `<table class="list py-hist"><thead><tr><th>Date</th><th>Mode</th><th>Reference / note</th><th style="text-align:right">Amount ₹</th><th></th></tr></thead><tbody>
+        ${ps.map(x => `<tr><td>${fmtDate(x.payDate)}</td><td><span class="py-mode ${x.mode === 'UPI' ? 'upi' : ''}">${esc(x.mode)}</span></td>
+          <td>${[x.ref && `Ref ${esc(x.ref)}`, x.note && esc(x.note), x.source === 'Invoice' && '<span class="muted">taken with invoice</span>'].filter(Boolean).join(' · ') || '<span class="muted">—</span>'}</td>
+          <td style="text-align:right"><b>${money(x.amount)}</b></td>
+          <td class="actions"><button type="button" class="btn sm danger" data-pdel="${x.id}" title="Delete this payment">×</button></td></tr>`).join('')}
+        </tbody><tfoot><tr><td colspan="3">Total received</td><td style="text-align:right">${money(p.paid)}</td><td></td></tr></tfoot></table>`
+        : '<div class="empty py-none">No payments received yet.</div>'}
+      ${p.bal > 0 ? `<form class="py-form" id="pyForm"><h4 class="py-h">Record a payment</h4>
+        <div class="py-grid">
+          <label>Date<input type="date" name="payDate" value="${CFG.today || isoToday()}" required></label>
+          <label>Mode<div class="iw-seg" id="pyMode">${PAY_MODES.map(m => `<button type="button" data-m="${m}" class="${mode === m ? 'on' : ''}">${m}</button>`).join('')}</div></label>
+          <label>Amount ₹<span class="iw-payin"><input type="number" name="amount" min="0.01" max="${p.bal}" step="0.01" inputmode="decimal" placeholder="0" required>
+            <button type="button" class="btn sm" id="pyFull" title="Fill the full balance">Full ₹${money(p.bal)}</button></span></label>
+          <label id="pyRefL" ${mode === 'UPI' ? '' : 'hidden'}>UPI ref / Txn ID<input name="ref" maxlength="100" placeholder="Optional"></label>
+          <label class="py-note">Note<input name="note" maxlength="300" placeholder="Optional"></label>
+        </div>
+        <div class="py-act"><span class="muted" id="pyAfter"></span><button class="btn primary" id="pySave">Save payment</button></div></form>` : ''}`;
+    $$('[data-pdel]').forEach(b => b.onclick = async () => {
+      const x = ps.find(y => y.id == b.dataset.pdel);
+      if (!await confirmBox(`Delete the ${x.mode} payment of ₹${money(x.amount)} dated ${fmtDate(x.payDate)}?`)) return;
+      try { setCur(await api('DELETE', `/api/invoice-payments/${x.id}`)); toast('Payment deleted'); } catch (e) { toast(e.message, true); }
+    });
+    const f = $('#pyForm'); if (!f) return;
+    const after = () => { const v = Number(f.amount.value) || 0; $('#pyAfter').textContent = v > 0 ? (v >= p.bal ? 'This clears the balance.' : `Balance after this: ₹ ${money(p.bal - v)}`) : ''; };
+    $$('#pyMode button').forEach(b => b.onclick = () => { mode = b.dataset.m; $$('#pyMode button').forEach(x => x.classList.toggle('on', x === b)); $('#pyRefL').hidden = mode !== 'UPI'; });
+    $('#pyFull').onclick = () => { f.amount.value = p.bal; after(); };
+    f.amount.oninput = () => { if (Number(f.amount.value) > p.bal) f.amount.value = p.bal; after(); };
+    f.onsubmit = async e => {
+      e.preventDefault(); const btn = $('#pySave'); btn.disabled = true;
+      try {
+        setCur(await api('POST', `/api/invoices/${cur.id}/payments`, { payDate: f.payDate.value, mode, amount: Number(f.amount.value),
+          ref: mode === 'UPI' ? f.ref.value.trim() : '', note: f.note.value.trim() }));
+        toast('Payment saved');
+      } catch (err) { toast(err.message, true); btn.disabled = false; }
+    };
+  };
+  // keep the list row in step with the invoice just changed
+  const setCur = s => {
+    cur = s; if (INV?.id === s.id) INV = null;
+    const i = list.find(x => x.id === s.id); if (i) Object.assign(i, { paidAmount: s.paidAmount, totalFinal: s.totalFinal });
+    stats(); drawList(); drawDet();
+  };
+  const open = async iid => {
+    try { cur = await api('GET', `/api/invoices/${iid}`); } catch (e) { cur = null; toast(e.message, true); }
+    drawList(); drawDet();
+    if (cur && matchMedia('(max-width: 900px)').matches) $('#pyDet').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+  $('#pyQ').oninput = drawList;
+  stats(); drawList(); drawDet();
+  if (id) open(Number(id));
 }
 
 // ------------------------------------------------------------ change password

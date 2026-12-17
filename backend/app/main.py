@@ -1845,6 +1845,12 @@ class InvoiceIn(BaseModel):
     billingType: Optional[str] = None
     discountType: Optional[str] = None   # "amount" or "percent"; the per-item discounts already carry its share
     discountValue: Optional[float] = None
+    paymentMode: Optional[str] = None    # "Cash" or "UPI"
+    paidAmount: Optional[float] = None
+    paymentRef: Optional[str] = None     # UPI transaction id
+
+
+PAYMENT_MODES = ("Cash", "UPI")
 
 
 def _d(v) -> Decimal:
@@ -1889,19 +1895,37 @@ def _save_invoice(uid, body: InvoiceIn, inv_id=None):
     if sum((_d(it.discount) for it in body.items), Decimal(0)) > sub * MAX_DISC_PCT / 100 + Decimal("0.01"):
         raise HTTPException(400, f"Discount cannot be more than {MAX_DISC_PCT}% of the sub total")
     rows, t = _calc(body.items)
+    mode = body.paymentMode if body.paymentMode in PAYMENT_MODES else None
+    paid = _d(body.paidAmount) if body.paidAmount else Decimal(0)
+    if paid < 0:
+        raise HTTPException(400, "Paid amount cannot be negative")
+    if paid > t["f"] + Decimal("0.01"):
+        raise HTTPException(400, "Paid amount cannot be more than the amount payable")
+    if paid and not mode:
+        raise HTTPException(400, "Choose Cash or UPI for the payment")
+    ref = (body.paymentRef or "").strip()[:100] if mode == "UPI" else ""
     head = (
         body.clinicId, body.clinicName.strip(), (body.clinicAddress or "").strip(), (body.clinicMobile or "").strip(),
         body.billDate, t["a"], t["d"], t["t"], t["f"], t["m"],
         body.startDate, body.endDate, body.edition if body.edition in EDITIONS else None,
         body.billingType if body.billingType in BILLING_TYPES else None, dtype, dval,
+        mode, paid, ref or None,
     )
     with db.conn() as c:
         cur = c.cursor(as_dict=True)
+        later = Decimal(0)
+        if inv_id is not None:
+            cur.execute(
+                "SELECT ISNULL(SUM(p.Amount),0) AS s FROM InvoicePayments p JOIN Invoices v ON v.Id=p.InvoiceId "
+                "WHERE p.InvoiceId=%s AND v.UserId=%s AND p.Source<>'Invoice'", (inv_id, uid))
+            later = _d(cur.fetchone()["s"])
+            if paid + later > t["f"] + Decimal("0.01"):
+                raise HTTPException(400, f"Payments received (₹{paid + later:,.2f}) are more than the amount payable (₹{t['f']:,.2f})")
         if inv_id is None:
             cur.execute(
                 "INSERT INTO Invoices(UserId,ClinicId,ClinicName,ClinicAddress,ClinicMobile,BillDate,TotalAmount,TotalDiscount,TotalTax,TotalFinal,TotalAmc,"
-                "StartDate,EndDate,Edition,BillingType,DiscountType,DiscountValue) "
-                "OUTPUT INSERTED.Id VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "StartDate,EndDate,Edition,BillingType,DiscountType,DiscountValue,PaymentMode,PaidAmount,PaymentRef) "
+                "OUTPUT INSERTED.Id VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (uid, *head),
             )
             inv_id = cur.fetchone()["Id"]
@@ -1909,7 +1933,7 @@ def _save_invoice(uid, body: InvoiceIn, inv_id=None):
             cur.execute(
                 "UPDATE Invoices SET ClinicId=%s,ClinicName=%s,ClinicAddress=%s,ClinicMobile=%s,BillDate=%s,TotalAmount=%s,TotalDiscount=%s,"
                 "TotalTax=%s,TotalFinal=%s,TotalAmc=%s,StartDate=%s,EndDate=%s,Edition=%s,BillingType=%s,DiscountType=%s,DiscountValue=%s,"
-                "UpdatedAt=SYSUTCDATETIME() WHERE Id=%s AND UserId=%s",
+                "PaymentMode=%s,PaidAmount=%s,PaymentRef=%s,UpdatedAt=SYSUTCDATETIME() WHERE Id=%s AND UserId=%s",
                 (*head, inv_id, uid),
             )
             if cur.rowcount == 0:
@@ -1921,7 +1945,23 @@ def _save_invoice(uid, body: InvoiceIn, inv_id=None):
                 "ProductAmount,CloudAmount,InstallAmount,AmcChargeAmount) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (inv_id, *r),
             )
+        cur.execute("DELETE FROM InvoicePayments WHERE InvoiceId=%s AND Source='Invoice'", (inv_id,))
+        if paid:
+            cur.execute(
+                "INSERT INTO InvoicePayments(InvoiceId,PayDate,Mode,Amount,Ref,Source) VALUES(%s,%s,%s,%s,%s,'Invoice')",
+                (inv_id, body.billDate, mode, paid, ref or None))
+        _sync_paid(cur, inv_id)
     return get_invoice(inv_id, uid)
+
+
+def _sync_paid(cur, inv_id):
+    """Invoices.PaidAmount always holds the total of its payments."""
+    cur.execute("UPDATE Invoices SET PaidAmount=(SELECT ISNULL(SUM(Amount),0) FROM InvoicePayments WHERE InvoiceId=%s) WHERE Id=%s", (inv_id, inv_id))
+
+
+def _pay_out(p):
+    return {"id": p["Id"], "payDate": p["PayDate"], "mode": p["Mode"], "amount": p["Amount"], "ref": p["Ref"],
+            "note": p["Note"], "source": p["Source"], "createdAt": p["CreatedAt"]}
 
 
 def _inv_out(r):
@@ -1931,6 +1971,7 @@ def _inv_out(r):
         "totalTax": r["TotalTax"], "totalFinal": r["TotalFinal"], "totalAmc": r["TotalAmc"], "updatedAt": r["UpdatedAt"],
         "startDate": r.get("StartDate"), "endDate": r.get("EndDate"), "edition": r.get("Edition"), "billingType": r.get("BillingType"),
         "discountType": r.get("DiscountType"), "discountValue": r.get("DiscountValue"),
+        "paymentMode": r.get("PaymentMode"), "paidAmount": r.get("PaidAmount"), "paymentRef": r.get("PaymentRef"),
     }
 
 
@@ -1945,8 +1986,11 @@ def list_invoices(uid: int = Depends(current_user)):
         by = defaultdict(list)
         for it in items:
             by[it["InvoiceId"]].append(it["PackageName"])
+        last = {p["InvoiceId"]: p["d"] for p in db.query(
+            "SELECT p.InvoiceId, MAX(p.PayDate) AS d FROM InvoicePayments p JOIN Invoices v ON v.Id=p.InvoiceId WHERE v.UserId=%s GROUP BY p.InvoiceId", (uid,))}
         for o in out:
             o["packages"] = by.get(o["id"], [])
+            o["lastPaidOn"] = last.get(o["id"])
     return out
 
 
@@ -1965,6 +2009,8 @@ def get_invoice(iid: int, uid: int = Depends(current_user)):
         }
         for i in db.query("SELECT * FROM InvoiceItems WHERE InvoiceId=%s ORDER BY SortOrder", (iid,))
     ]
+    out["payments"] = [_pay_out(p) for p in db.query(
+        "SELECT * FROM InvoicePayments WHERE InvoiceId=%s ORDER BY PayDate, Id", (iid,))]
     return out
 
 
@@ -1982,6 +2028,51 @@ def update_invoice(iid: int, body: InvoiceIn, uid: int = Depends(current_user)):
 def delete_invoice(iid: int, uid: int = Depends(current_user)):
     db.execute("DELETE FROM Invoices WHERE Id=%s AND UserId=%s", (iid, uid))
     return {"ok": True}
+
+
+class PaymentIn(BaseModel):
+    payDate: dt.date
+    mode: str
+    amount: float
+    ref: Optional[str] = None
+    note: Optional[str] = None
+
+
+@app.post("/api/invoices/{iid}/payments")
+def add_payment(iid: int, body: PaymentIn, uid: int = Depends(current_user)):
+    if body.mode not in PAYMENT_MODES:
+        raise HTTPException(400, "Choose Cash or UPI for the payment")
+    amt = _d(body.amount)
+    if amt <= 0:
+        raise HTTPException(400, "Enter the amount received")
+    with db.conn() as c:
+        cur = c.cursor(as_dict=True)
+        cur.execute("SELECT TotalFinal, ISNULL(PaidAmount,0) AS Paid FROM Invoices WHERE Id=%s AND UserId=%s", (iid, uid))
+        inv = cur.fetchone()
+        if not inv:
+            raise HTTPException(404, "Invoice not found")
+        balance = _d(inv["TotalFinal"]) - _d(inv["Paid"])
+        if amt > balance + Decimal("0.01"):
+            raise HTTPException(400, f"Amount is more than the balance due (₹{max(balance, Decimal(0)):,.2f})")
+        ref = (body.ref or "").strip()[:100] if body.mode == "UPI" else ""
+        cur.execute(
+            "INSERT INTO InvoicePayments(InvoiceId,PayDate,Mode,Amount,Ref,Note) VALUES(%s,%s,%s,%s,%s,%s)",
+            (iid, body.payDate, body.mode, amt, ref or None, (body.note or "").strip()[:300] or None))
+        _sync_paid(cur, iid)
+    return get_invoice(iid, uid)
+
+
+@app.delete("/api/invoice-payments/{pid}")
+def delete_payment(pid: int, uid: int = Depends(current_user)):
+    with db.conn() as c:
+        cur = c.cursor(as_dict=True)
+        cur.execute("SELECT p.InvoiceId FROM InvoicePayments p JOIN Invoices v ON v.Id=p.InvoiceId WHERE p.Id=%s AND v.UserId=%s", (pid, uid))
+        r = cur.fetchone()
+        if not r:
+            raise HTTPException(404, "Payment not found")
+        cur.execute("DELETE FROM InvoicePayments WHERE Id=%s", (pid,))
+        _sync_paid(cur, r["InvoiceId"])
+    return get_invoice(r["InvoiceId"], uid)
 
 
 # ---------------------------------------------------------------- static SPA
