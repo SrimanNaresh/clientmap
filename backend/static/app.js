@@ -121,7 +121,7 @@ $$('[data-logout]').forEach(b => b.addEventListener('click', async () => {
 const closeDrawer = () => NAV.close();
 
 const ROUTES = {
-  '': dashboard, projects, customers, share, route: routeView, near: nearView, area: areaView, plan: planView, visits, visit: visitForm,
+  '': dashboard, projects, customers, packages, share, route: routeView, near: nearView, area: areaView, plan: planView, visits, visit: visitForm,
   followups, invoice: invoiceView, invoices, password: passwordView, voice: voiceView,
 };
 async function router() {
@@ -365,6 +365,241 @@ async function customerForm(c, after) {
     try {
       const saved = await api(c?.id ? 'PUT' : 'POST', c?.id ? `/api/customers/${c.id}` : '/api/customers', body);
       closeModal(); toast('Customer saved'); after ? after(saved) : customers();
+    } catch (err) { toast(err.message, true); }
+  };
+}
+
+// ------------------------------------------------------------ package master
+// Each package has two editions: Web (cost + cloud per year) and Windows exe (cost + installation + AMC per year).
+// One Cost for both editions.
+const webTotal = p => r2((Number(p.cost) || 0) + (Number(p.webCloud) || 0));
+const winTotal = p => r2((Number(p.cost) || 0) + (Number(p.winInstall) || 0) + (Number(p.winAmc) || 0));
+const EDITIONS = ['Web', 'Windows'];
+// What a package puts on an invoice row for an edition: Amount = that edition's total, AMC = its yearly renewal.
+const editionPrice = (p, ed) => ed === 'Windows' ? { amount: winTotal(p), amc: r2(p.winAmc) } : { amount: webTotal(p), amc: r2(p.webCloud) };
+async function packages() {
+  title('Package Master');
+  const ps = await api('GET', '/api/packages?all=1');
+  view.innerHTML = `<div class="toolbar"><h2 class="grow">Package Master</h2><button class="btn" id="bulk">Bulk edit</button><button class="btn primary" id="add">+ Add package</button></div>
+  <section class="card pkl">
+    <div class="pkl-head">
+      <div class="pkl-title"><b>Packages</b><span class="pkl-meta" id="meta"></span></div>
+      <div class="pkl-tools">
+        <div class="pkl-seg" role="group" aria-label="Show">${['All', 'Active', 'Inactive'].map((s, i) => `<button type="button" data-st="${s}" class="${i ? '' : 'on'}">${s}</button>`).join('')}</div>
+        <label class="pkl-search"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><input id="q" type="search" placeholder="Search packages" aria-label="Search packages"></label>
+      </div>
+    </div>
+    <div class="table-wrap" id="tbl"></div>
+    <div class="pkl-foot"><span><i class="pkl-sw pkm-web"></i>Web total = Cost + Cloud / yr</span><span><i class="pkl-sw pkm-win"></i>Windows total = Cost + Installation + AMC / yr</span><span>Inactive packages are hidden on new invoices.</span></div>
+  </section>`;
+  let st = 'All';
+  const n = v => money(v).replace(/\.00$/, '');
+  const act = ps.filter(p => p.isActive).length;
+  $('#meta').textContent = `${ps.length} total · ${act} active${ps.length - act ? ` · ${ps.length - act} inactive` : ''}`;
+  const draw = () => {
+    const q = $('#q').value.trim().toLowerCase();
+    const rows = ps.filter(p => (st === 'All' || (st === 'Active') === p.isActive)
+      && (!q || [p.name, p.description].some(x => (x || '').toLowerCase().includes(q))));
+    $('#tbl').innerHTML = rows.length ? `<table class="list stack pkm"><thead>
+      <tr><th rowspan="2" class="pkm-no">#</th><th rowspan="2" class="pkm-name">Package</th><th rowspan="2" class="r">Cost ₹</th>
+        <th colspan="2" class="pkm-g pkm-web">Web</th><th colspan="3" class="pkm-g pkm-win">Windows (exe)</th>
+        <th rowspan="2" class="r">Tax</th><th rowspan="2">Status</th><th rowspan="2"><span class="sr-only">Actions</span></th></tr>
+      <tr><th class="r pkm-web">Cloud / yr</th><th class="r pkm-web">Total ₹</th><th class="r pkm-win">Installation</th><th class="r pkm-win">AMC / yr</th><th class="r pkm-win">Total ₹</th></tr></thead><tbody>
+    ${rows.map(p => `<tr class="${p.isActive ? '' : 'pkm-off'}"><td data-l="#" class="pkm-no">${ps.indexOf(p) + 1}</td>
+      <td data-l="Package" class="pkm-name"><div class="pkm-pn">${esc(p.name)}</div>${p.description ? `<div class="pkm-pd">${esc(p.description)}</div>` : ''}</td>
+      <td data-l="Cost ₹" class="r">${n(p.cost)}</td>
+      <td data-l="Cloud / yr" class="r pkm-sep">${n(p.webCloud)}</td><td data-l="Web total" class="r pkm-tot pkm-web">${n(webTotal(p))}</td>
+      <td data-l="Installation" class="r pkm-sep">${n(p.winInstall)}</td><td data-l="AMC / yr" class="r">${n(p.winAmc)}</td><td data-l="Windows total" class="r pkm-tot pkm-win">${n(winTotal(p))}</td>
+      <td data-l="Tax" class="r pkm-sep">${Number(p.taxPercent)}%</td>
+      <td data-l="Status"><span class="pkm-st ${p.isActive ? 'on' : ''}">${p.isActive ? 'Active' : 'Inactive'}</span></td>
+      <td class="actions"><div class="pkm-acts"><button class="btn sm" data-edit="${p.id}">Edit</button><button class="btn sm ghost pkm-del" data-del="${p.id}">Delete</button></div></td></tr>`).join('')}
+    </tbody></table>` : `<div class="empty">${ps.length ? 'No packages match.' : 'No packages yet. Click “+ Add package” to create one.'}</div>`;
+    $$('[data-edit]').forEach(b => b.onclick = () => packageForm(ps.find(p => p.id == b.dataset.edit)));
+    $$('[data-del]').forEach(b => b.onclick = async () => {
+      const p = ps.find(x => x.id == b.dataset.del);
+      if (!await confirmBox(`Delete package "${p.name}"? Saved invoices keep it.`)) return;
+      try { await api('DELETE', `/api/packages/${p.id}`); toast('Package deleted'); packages(); } catch (e) { toast(e.message, true); }
+    });
+  };
+  $$('.pkl-seg button').forEach(b => b.onclick = () => { st = b.dataset.st; $$('.pkl-seg button').forEach(x => x.classList.toggle('on', x === b)); draw(); });
+  $('#q').oninput = draw; draw();
+  $('#add').onclick = () => packageForm();
+  $('#bulk').onclick = () => packagesBulk(ps);
+}
+// Bulk edit: every package in one editable grid, saved together. Each price keeps a % of Cost next to its ₹ amount.
+const PKG_PRICES = ['webCloud', 'winInstall', 'winAmc'];
+function packagesBulk(list) {
+  title('Package Master · Bulk edit');
+  const pctOf = (r, k) => (r.cost && r[k] ? r2(r[k] / r.cost * 100) : '');
+  const load = p => { const r = { ...p }; r.pct = {}; PKG_PRICES.forEach(k => { r.pct[k] = pctOf(r, k); }); return r; };
+  const key = r => JSON.stringify([r.name.trim(), r2(r.cost), r2(r.webCloud), r2(r.winInstall), r2(r.winAmc), Number(r.taxPercent) || 0, !!r.isActive]);
+  let rows = list.map(load);
+  const orig = new Map(list.map(p => [p.id, key(p)]));
+  const blankNew = () => load({ id: null, name: '', description: '', cost: 0, webCloud: 0, winInstall: 0, winAmc: 0, taxPercent: 18, isActive: true });
+  const isEmptyNew = r => !r.id && !r.name.trim() && !r.cost && !r.webCloud && !r.winInstall && !r.winAmc;
+  const changed = () => rows.filter(r => r.id ? orig.get(r.id) !== key(r) : !isEmptyNew(r));
+  const n = v => money(v).replace(/\.00$/, '');
+  const inp = (f, v, cls = '', extra = '') => `<input class="${cls}" data-f="${f}" type="number" min="0" step="0.01" inputmode="decimal" value="${v === '' || v == null || v === 0 ? '' : v}" placeholder="0" ${extra}>`;
+  const pair = (r, k, label) => `<div class="pkb-pair"><span class="pkf-pct">${inp('pct:' + k, r.pct[k], '', `aria-label="${label} %"`)}<i>%</i></span>${inp(k, r[k], '', `aria-label="${label} ₹"`)}</div>`;
+
+  view.innerHTML = `<div class="toolbar"><h2 class="grow" style="margin:0">Package Master · Bulk edit</h2>
+    <button class="btn" id="pbAdd">+ Add row</button><button class="btn" id="pbCancel">Cancel</button><button class="btn primary" id="pbSave">Save all</button></div>
+  <div class="card pkb-apply">
+    <b>Set for <span id="pbWho">all rows</span>:</b>
+    <label>Cloud ₹ / yr<input id="aCloud" type="number" min="0" step="0.01" placeholder="—"></label>
+    <label>Cloud %<input id="aCloudPct" type="number" min="0" step="0.01" placeholder="—"></label>
+    <label>Install %<input id="aInstPct" type="number" min="0" step="0.01" placeholder="—"></label>
+    <label>AMC %<input id="aAmcPct" type="number" min="0" step="0.01" placeholder="—"></label>
+    <label>Tax %<input id="aTax" type="number" min="0" max="100" step="0.01" placeholder="—"></label>
+    <label>Status<select id="aActive"><option value="">—</option><option value="1">Active</option><option value="0">Inactive</option></select></label>
+    <button class="btn sm primary" id="pbApply">Apply</button>
+    <span class="muted pkb-tip">Leave a box empty to keep each row's own value. Tick rows to change only those.</span>
+  </div>
+  <div class="card table-wrap" style="padding:0"><table class="pkb"><thead>
+    <tr><th rowspan="2"><input type="checkbox" id="pbAll" aria-label="Select all"></th><th rowspan="2">#</th><th rowspan="2">Package name</th><th rowspan="2" class="r">Cost ₹</th>
+      <th class="pkm-web">Web</th><th colspan="2" class="pkm-win">Windows (exe)</th><th rowspan="2" class="r">Tax %</th><th rowspan="2">Active</th>
+      <th colspan="2">Total ₹</th><th rowspan="2"></th></tr>
+    <tr><th class="pkm-web">Cloud / yr</th><th class="pkm-win">Installation</th><th class="pkm-win">AMC / yr</th><th class="r pkm-web">Web</th><th class="r pkm-win">Windows</th></tr>
+  </thead><tbody id="pbBody"></tbody></table></div>`;
+
+  const sel = new Set();
+  const drawWho = () => {
+    $('#pbWho').textContent = sel.size ? `${sel.size} selected row${sel.size > 1 ? 's' : ''}` : 'all rows';
+    const c = changed().length;
+    $('#pbSave').textContent = c ? `Save all (${c})` : 'Save all';
+    $('#pbAll').checked = rows.length > 0 && sel.size === rows.length;
+  };
+  const totals = (tr, r) => { $('[data-o="web"]', tr).textContent = n(webTotal(r)); $('[data-o="win"]', tr).textContent = n(winTotal(r)); };
+  const draw = () => {
+    $('#pbBody').innerHTML = rows.map((r, i) => `<tr data-i="${i}" class="${r.id && orig.get(r.id) !== key(r) ? 'pkb-dirty' : ''}${r.id ? '' : ' pkb-new'}">
+      <td><input type="checkbox" data-sel ${sel.has(r) ? 'checked' : ''} aria-label="Select row"></td><td class="muted">${i + 1}</td>
+      <td><input data-f="name" value="${esc(r.name)}" maxlength="200" placeholder="Package name" aria-label="Package name"></td>
+      <td>${inp('cost', r.cost, 'pkb-cost', 'aria-label="Cost"')}</td>
+      <td>${pair(r, 'webCloud', 'Cloud per year')}</td><td>${pair(r, 'winInstall', 'Installation')}</td><td>${pair(r, 'winAmc', 'AMC per year')}</td>
+      <td>${inp('taxPercent', r.taxPercent, 'pkb-tax', 'max="100" aria-label="Tax %"')}</td>
+      <td class="c"><input type="checkbox" data-f="isActive" ${r.isActive ? 'checked' : ''} aria-label="Active"></td>
+      <td class="r pkm-tot" data-o="web">${n(webTotal(r))}</td><td class="r pkm-tot" data-o="win">${n(winTotal(r))}</td>
+      <td>${r.id ? '' : '<button type="button" class="btn sm danger" data-rm title="Remove this new row">&times;</button>'}</td></tr>`).join('')
+      || '<tr><td colspan="12" class="empty">No packages. Use “+ Add row”.</td></tr>';
+    drawWho();
+  };
+  const body = $('#pbBody');
+  body.addEventListener('input', e => {
+    const t = e.target, tr = t.closest('tr'), f = t.dataset.f; if (!tr || !f) return;
+    const r = rows[tr.dataset.i];
+    if (f === 'name') r.name = t.value;
+    else if (f === 'isActive') r.isActive = t.checked;
+    else if (f.startsWith('pct:')) {
+      const k = f.slice(4); r.pct[k] = t.value === '' ? '' : Number(t.value);
+      if (t.value !== '') { r[k] = r2(r.cost * r.pct[k] / 100); $(`[data-f="${k}"]`, tr).value = r[k] || ''; }
+    } else {
+      const v = t.value === '' ? 0 : Number(t.value); r[f] = v;
+      if (f === 'cost') PKG_PRICES.forEach(k => { if (r.pct[k] !== '') { r[k] = r2(v * r.pct[k] / 100); $(`[data-f="${k}"]`, tr).value = r[k] || ''; } });
+      else if (PKG_PRICES.includes(f)) { r.pct[f] = pctOf(r, f); $(`[data-f="pct:${f}"]`, tr).value = r.pct[f]; }
+    }
+    totals(tr, r);
+    if (r.id) tr.classList.toggle('pkb-dirty', orig.get(r.id) !== key(r));
+    drawWho();
+  });
+  body.addEventListener('change', e => {
+    const t = e.target, tr = t.closest('tr'); if (!tr) return;
+    const r = rows[tr.dataset.i];
+    if (t.matches('[data-sel]')) { t.checked ? sel.add(r) : sel.delete(r); drawWho(); }
+  });
+  body.addEventListener('click', e => {
+    if (!e.target.matches('[data-rm]')) return;
+    const r = rows[e.target.closest('tr').dataset.i]; sel.delete(r); rows = rows.filter(x => x !== r); draw();
+  });
+  $('#pbAll').onchange = e => { sel.clear(); if (e.target.checked) rows.forEach(r => sel.add(r)); draw(); };
+  $('#pbAdd').onclick = () => { rows.push(blankNew()); draw(); $$('#pbBody [data-f="name"]').pop()?.focus(); };
+  $('#pbApply').onclick = () => {
+    const val = id => $(id).value === '' ? null : Number($(id).value);
+    const cloud = val('#aCloud'), cloudPct = val('#aCloudPct'), inst = val('#aInstPct'), amc = val('#aAmcPct'), tax = val('#aTax'), act = $('#aActive').value;
+    if ([cloud, cloudPct, inst, amc, tax].every(x => x == null) && !act) return toast('Enter at least one value to set', true);
+    if (tax != null && tax > 100) return toast('Tax % cannot be more than 100', true);
+    if (cloud != null && cloudPct != null) return toast('Use Cloud ₹ or Cloud %, not both', true);
+    const target = sel.size ? rows.filter(r => sel.has(r)) : rows;
+    target.forEach(r => {
+      const setPct = (k, p) => { r.pct[k] = p; r[k] = r2(r.cost * p / 100); };
+      if (cloud != null) { r.webCloud = r2(cloud); r.pct.webCloud = pctOf(r, 'webCloud'); }
+      if (cloudPct != null) setPct('webCloud', cloudPct);
+      if (inst != null) setPct('winInstall', inst);
+      if (amc != null) setPct('winAmc', amc);
+      if (tax != null) r.taxPercent = tax;
+      if (act) r.isActive = act === '1';
+    });
+    draw(); toast(`Updated ${target.length} row${target.length > 1 ? 's' : ''} — press Save all to keep`);
+  };
+  $('#pbCancel').onclick = async () => {
+    if (changed().length && !await confirmBox('Discard your unsaved changes?', 'Discard')) return;
+    packages();
+  };
+  $('#pbSave').onclick = async () => {
+    const items = changed().map(r => ({ id: r.id, name: r.name.trim(), description: r.description || '', cost: r2(r.cost), webCloud: r2(r.webCloud),
+      winInstall: r2(r.winInstall), winAmc: r2(r.winAmc), taxPercent: Number(r.taxPercent) || 0, isActive: !!r.isActive }));
+    if (!items.length) return toast('No changes to save');
+    const bad = items.findIndex(x => !x.name);
+    if (bad >= 0) return toast('Every row needs a package name', true);
+    const b = $('#pbSave'); b.disabled = true;
+    try { await api('POST', '/api/packages/bulk', { items }); toast(`Saved ${items.length} package${items.length > 1 ? 's' : ''}`); packages(); }
+    catch (err) { toast(err.message, true); b.disabled = false; }
+  };
+  draw();
+}
+function packageForm(p, after) {
+  const v = p || { name: '', description: '', cost: 0, webCloud: 0, winInstall: 0, winAmc: 0, taxPercent: 18, isActive: true };
+  const num = (name, label, val) => `<input name="${name}" type="number" min="0" step="0.01" inputmode="decimal" value="${val || ''}" placeholder="0" aria-label="${label}">`;
+  const pair = (name, label) => `<div class="pkf-pair"><span class="pkf-pct"><input name="${name}Pct" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0" aria-label="${label} %"><i>%</i></span>${num(name, `${label} ₹`)}</div>`;
+  const m = modal(`<h3>${p?.id ? 'Edit package' : 'Add package'}</h3><form class="grid pkf">
+    <div class="pkf-top">
+      <label>Package name *<input name="name" required maxlength="200" value="${esc(v.name)}" placeholder="e.g. Clinic Management"></label>
+      <label>Cost ₹<input name="cost" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0"></label>
+      <label>Tax %<input name="taxPercent" type="number" min="0" max="100" step="0.01" inputmode="decimal" value="${v.taxPercent ?? ''}"></label>
+    </div>
+    <label>Description<input name="description" maxlength="500" value="${esc(v.description)}" placeholder="Optional"></label>
+    <div class="pkf-grid">
+      <span></span><b>Install</b><b title="Web: cloud · Windows: AMC">Per year</b><b>Total ₹</b>
+      <span class="pkf-ed pkm-web">Web</span><span class="pkf-na">—</span>${pair('webCloud', 'Web cloud per year')}<output id="webSum"></output>
+      <span class="pkf-ed pkm-win">Windows</span>${pair('winInstall', 'Windows installation')}${pair('winAmc', 'Windows AMC per year')}<output id="winSum"></output>
+    </div>
+    <div class="muted pkf-hint">Type a % of Cost to get the amount, or type the amount directly.
+    </div>
+    <div class="pkf-foot">
+      <label class="pkf-active"><input type="checkbox" name="isActive" ${v.isActive ? 'checked' : ''}> Active</label>
+      <div class="modal-actions"><button type="button" class="btn" data-x>Cancel</button><button class="btn primary">Save</button></div>
+    </div></form>`);
+  const f = m.querySelector('form'), el = f.elements;
+  // fill numbers after render so the helper stays short
+  [['cost', v.cost], ['webCloud', v.webCloud], ['winInstall', v.winInstall], ['winAmc', v.winAmc]]
+    .forEach(([k, x]) => { el[k].value = x || ''; });
+  const read = () => ({ cost: r2(el.cost.value), webCloud: r2(el.webCloud.value),
+    winInstall: r2(el.winInstall.value), winAmc: r2(el.winAmc.value), taxPercent: Number(el.taxPercent.value) || 0 });
+  const sums = () => {
+    const x = read(), n = t => money(t).replace(/\.00$/, '');
+    m.querySelector('#webSum').textContent = n(webTotal(x));
+    m.querySelector('#winSum').textContent = n(winTotal(x));
+  };
+  const PRICES = ['webCloud', 'winInstall', 'winAmc'];
+  const pctOf = k => { const c = r2(el.cost.value), a = r2(el[k].value); el[k + 'Pct'].value = c && a ? r2(a / c * 100) : ''; };
+  const amtOf = k => { const p = el[k + 'Pct'].value; if (p !== '') el[k].value = r2(r2(el.cost.value) * Number(p) / 100) || ''; };
+  PRICES.forEach(pctOf);
+  f.oninput = e => {
+    const n = e.target.name;
+    if (n === 'cost') PRICES.forEach(amtOf);              // % stays, amounts follow the new Cost
+    else if (n.endsWith('Pct')) amtOf(n.slice(0, -3));
+    else if (PRICES.includes(n)) pctOf(n);
+    sums();
+  };
+  sums();
+  m.querySelector('[data-x]').onclick = closeModal;
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const body = { name: el.name.value.trim(), description: el.description.value.trim(), ...read(), isActive: el.isActive.checked };
+    if (!body.name) return toast('Enter a package name', true);
+    if (body.taxPercent > 100) return toast('Tax % cannot be more than 100', true);
+    try {
+      const saved = await api(p?.id ? 'PUT' : 'POST', p?.id ? `/api/packages/${p.id}` : '/api/packages', body);
+      closeModal(); toast('Package saved'); after ? after(saved) : packages();
     } catch (err) { toast(err.message, true); }
   };
 }
@@ -1681,22 +1916,45 @@ async function followups() {
 }
 
 // ------------------------------------------------------------ invoice
+// A 3-step wizard (Details → Packages → Preview) that fits the screen without page scrolling.
+// One Web/Windows choice, billing and service period for the whole invoice, one common discount spread over the packages.
 let INV = null; // current invoice draft
-const newRow = (pkg) => ({ pkgId: pkg?.id ?? null, name: pkg?.name ?? '', checked: false, billingType: 'One time', amount: 0, discount: 0, taxPercent: 18, amc: 0 });
-function calcRow(r) {
-  const amount = r2(r.amount), discount = r2(r.discount);
-  const tax = r2((amount - discount) * (Number(r.taxPercent) || 0) / 100);
-  return { amount, discount, tax, final: r2(amount - discount + tax), amc: r2(r.amc) };
+const PERIOD_MONTHS = { 'One time': 12, Monthly: 1, Quarterly: 3, 'Half-yearly': 6, Yearly: 12 };
+// How a line's amount is split: Web = Product + Cloud, Windows = Product + Installation + AMC.
+const PARTS = { Web: [['product', 'Product'], ['cloud', 'Cloud']], Windows: [['product', 'Product'], ['install', 'Install'], ['amcc', 'AMC']] };
+const partsOf = ed => PARTS[ed] || PARTS.Web;
+const editionParts = (p, ed) => ed === 'Windows'
+  ? { product: r2(p.cost), install: r2(p.winInstall), amcc: r2(p.winAmc) }
+  : { product: r2(p.cost), cloud: r2(p.webCloud) };
+const partSum = (x, ed) => r2(partsOf(ed).reduce((a, [k]) => a + (Number(x[k]) || 0), 0));
+const selItem = (p, edition) => ({ pkgId: p.id, name: p.name, taxPercent: Number(p.taxPercent) || 0, ...editionPrice(p, edition), ...editionParts(p, edition) });
+// Lines with the common discount shared out by amount (the last line takes the rounding remainder).
+const MAX_DISC_PCT = 50;   // common discount may not go above 50% of the sub total
+function invLines(inv) {
+  const items = inv.sel, base = r2(items.reduce((a, x) => a + (Number(x.amount) || 0), 0));
+  const v = Number(inv.disc.value) || 0, cap = r2(base * MAX_DISC_PCT / 100);
+  const dTotal = base ? Math.min(cap, inv.disc.type === 'percent' ? r2(base * Math.min(v, MAX_DISC_PCT) / 100) : r2(v)) : 0;
+  let left = dTotal;
+  return items.map((x, i) => {
+    const amount = r2(x.amount);
+    const discount = i === items.length - 1 ? r2(left) : r2(base ? dTotal * amount / base : 0);
+    left = r2(left - discount);
+    const tax = r2((amount - discount) * (Number(x.taxPercent) || 0) / 100);
+    return { ...x, amount, discount, tax, final: r2(amount - discount + tax), amc: r2(x.amc) };
+  });
 }
-function totals(rows) {
-  return rows.filter(r => r.checked).map(calcRow).reduce((t, c) => ({
-    amount: t.amount + c.amount, discount: t.discount + c.discount, tax: t.tax + c.tax, final: t.final + c.final, amc: t.amc + c.amc,
-  }), { amount: 0, discount: 0, tax: 0, final: 0, amc: 0 });
+function invTotals(lines) {
+  return lines.reduce((t, c) => ({ amount: t.amount + c.amount, discount: t.discount + c.discount, tax: t.tax + c.tax, final: t.final + c.final, amc: t.amc + c.amc }),
+    { amount: 0, discount: 0, tax: 0, final: 0, amc: 0 });
 }
 function letterheadHTML(inv) {
-  const rows = inv.rows.filter(r => r.checked);
-  const t = totals(inv.rows);
-  const c = inv.clinic || {};
+  const lines = invLines(inv), t = invTotals(lines), c = inv.clinic || {}, parts = partsOf(inv.edition);
+  const meta = [
+    ['Invoice', inv.id ? `#${inv.id}` : 'Draft'], ['Date', fmtDate(inv.billDate)],
+    ['Type', inv.edition], ['Billing', inv.billingType],
+    (inv.startDate || inv.endDate) && ['Period', `${fmtDate(inv.startDate) || '…'} to ${fmtDate(inv.endDate) || '…'}`],
+  ].filter(Boolean);
+  const discLabel = inv.disc.type === 'percent' && Number(inv.disc.value) ? ` (${Number(inv.disc.value)}%)` : '';
   return `<div class="a4">
     <div class="lh-head">
       <div class="lh-left">
@@ -1710,12 +1968,13 @@ function letterheadHTML(inv) {
         ${c.mobile ? `<div>Mobile: ${esc(c.mobile)}</div>` : ''}
       </div>
     </div>
-    <div class="lh-date"><b>Date:</b> ${fmtDate(inv.billDate)}</div>
+    <div class="lh-meta">${meta.map(([k, v]) => `<div><span>${k}</span><b>${esc(v)}</b></div>`).join('')}</div>
     <div class="lh-title">Package Details</div>
-    <table class="lh-table"><thead><tr><th>#</th><th>Package</th><th>Billing</th><th class="r">Amount (₹)</th><th class="r">Discount (₹)</th><th class="r">Tax (₹)</th><th class="r">Final Amount (₹)</th><th class="r">AMC (₹)</th></tr></thead>
-    <tbody>${rows.length ? rows.map((r, i) => { const k = calcRow(r); return `<tr><td>${i + 1}</td><td>${esc(r.name)}</td><td>${esc(r.billingType)}</td><td class="r">${money(k.amount)}</td><td class="r">${money(k.discount)}</td><td class="r">${money(k.tax)}</td><td class="r">${money(k.final)}</td><td class="r">${money(k.amc)}</td></tr>`; }).join('')
-      : '<tr><td colspan="8" style="text-align:center;color:#888">No packages selected</td></tr>'}</tbody>
-    <tfoot><tr><td></td><td colspan="2">Total</td><td class="r">${money(t.amount)}</td><td class="r">${money(t.discount)}</td><td class="r">${money(t.tax)}</td><td class="r">${money(t.final)}</td><td class="r">${money(t.amc)}</td></tr></tfoot></table>
+    <table class="lh-table${parts.length > 2 ? ' sm' : ''}"><thead><tr><th>#</th><th>Package</th>${parts.map(([, l]) => `<th class="r">${l} (₹)</th>`).join('')}<th class="r">Amount (₹)</th><th class="r">Discount (₹)</th><th class="r">Tax (₹)</th><th class="r">Final Amount (₹)</th><th class="r">AMC / yr (₹)</th></tr></thead>
+    <tbody>${lines.length ? lines.map((r, i) => `<tr><td>${i + 1}</td><td>${esc(r.name)}</td>${parts.map(([k]) => `<td class="r">${money(r[k] || 0)}</td>`).join('')}<td class="r">${money(r.amount)}</td><td class="r">${money(r.discount)}</td><td class="r">${money(r.tax)}</td><td class="r">${money(r.final)}</td><td class="r">${money(r.amc)}</td></tr>`).join('')
+      : `<tr><td colspan="${7 + parts.length}" style="text-align:center;color:#888">No packages selected</td></tr>`}</tbody>
+    <tfoot><tr><td></td><td>Total</td>${parts.map(([k]) => `<td class="r">${money(lines.reduce((a, r) => a + (Number(r[k]) || 0), 0))}</td>`).join('')}<td class="r">${money(t.amount)}</td><td class="r">${money(t.discount)}</td><td class="r">${money(t.tax)}</td><td class="r">${money(t.final)}</td><td class="r">${money(t.amc)}</td></tr></tfoot></table>
+    <div class="lh-sum"><div><span>Sub total</span><b>₹ ${money(t.amount)}</b></div>${t.discount ? `<div><span>Discount${discLabel}</span><b>− ₹ ${money(t.discount)}</b></div>` : ''}${t.tax ? `<div><span>Tax</span><b>₹ ${money(t.tax)}</b></div>` : ''}<div class="g"><span>Amount payable</span><b>₹ ${money(t.final)}</b></div></div>
     <div class="lh-spacer"></div>
     <div class="lh-foot">${esc(COMPANY.site)}</div>
   </div>`;
@@ -1723,7 +1982,7 @@ function letterheadHTML(inv) {
 function printLetterhead(inv) {
   let root = $('#printRoot');
   if (!root) { root = document.createElement('div'); root.id = 'printRoot'; document.body.appendChild(root); }
-  root.innerHTML = $('#a4src') ? $('#a4src').innerHTML : letterheadHTML(inv);
+  root.innerHTML = letterheadHTML(inv);
   const old = document.title;
   document.title = `Invoice - ${(inv.clinic?.name || 'Clinic').replace(/[\\/:*?"<>|]/g, '')} - ${fmtDate(inv.billDate)}`;
   const img = root.querySelector('img');
@@ -1733,197 +1992,364 @@ function printLetterhead(inv) {
 async function invoiceView(id, action) {
   title('Invoice');
   const [pkgs, clinics, custs] = await Promise.all([api('GET', '/api/packages'), api('GET', '/api/clinics'), api('GET', '/api/customers')]);
-  // Bill To choices: Customer Master entries first, then saved clinics.
   const custEntry = c => ({ id: null, customerId: c.id, kind: 'Customer', name: c.name, mobile: c.mobile, contactPerson: c.contactPerson, url: c.url,
     duration: c.duration, startDate: c.startDate, endDate: c.endDate, custAddress: c.address,
-    // printed under the name on the invoice: contact person, then the address
     address: [c.contactPerson && `Kind Attn: ${c.contactPerson}`, c.address].filter(Boolean).join('\n') });
   const billTo = () => [...custs.map(custEntry), ...clinics.map(c => ({ ...c, kind: 'Clinic' }))];
+  const blank = () => {
+    const today = CFG.today || isoToday();
+    return { id: null, step: 1, clinic: null, billDate: today, edition: 'Web', billingType: 'Yearly', startDate: today,
+      endDate: endAfterMonths(today, 12), disc: { type: 'amount', value: 0 }, sel: [] };
+  };
   if (id) {
-    const inv = await api('GET', `/api/invoices/${id}`);
-    const rows = pkgs.map(newRow);
-    inv.items.forEach(it => {
-      let r = rows.find(x => x.name.toLowerCase() === it.packageName.toLowerCase() && !x.checked);
-      if (!r) { r = newRow(); r.name = it.packageName; rows.push(r); }
-      Object.assign(r, { checked: true, billingType: it.billingType, amount: Number(it.amount), discount: Number(it.discount), taxPercent: Number(it.taxPercent), amc: Number(it.amcAmount) });
-    });
-    INV = { id: inv.id, clinic: { id: inv.clinicId, name: inv.clinicName, address: inv.clinicAddress, mobile: inv.clinicMobile }, billDate: String(inv.billDate).slice(0, 10), rows };
-  } else if (!INV || INV.id) {
-    INV = { id: null, clinic: null, billDate: CFG.today || isoToday(), rows: pkgs.map(newRow) };
-  } else {
-    // keep the draft; sync with current package catalogue
-    pkgs.forEach(p => { const r = INV.rows.find(x => x.pkgId === p.id); if (r) r.name = p.name; else INV.rows.push(newRow(p)); });
-    INV.rows = INV.rows.filter(r => r.pkgId == null || pkgs.some(p => p.id === r.pkgId));
-  }
+    const s = await api('GET', `/api/invoices/${id}`);
+    const it0 = s.items[0] || {};
+    const ed = s.edition || it0.edition || 'Web';
+    const iso = d => d ? String(d).slice(0, 10) : '';
+    INV = {
+      id: s.id, step: action === 'print' ? 3 : (INV && INV.id === s.id && INV.step) || 1, clinic: { id: s.clinicId, name: s.clinicName, address: s.clinicAddress, mobile: s.clinicMobile },
+      billDate: iso(s.billDate), edition: EDITIONS.includes(ed) ? ed : 'Web', billingType: s.billingType || it0.billingType || 'One time',
+      startDate: iso(s.startDate), endDate: iso(s.endDate),
+      disc: s.discountType ? { type: s.discountType, value: Number(s.discountValue) || 0 }
+        : { type: 'amount', value: r2(s.items.reduce((a, x) => a + Number(x.discount || 0), 0)) },
+      sel: s.items.map(x => {
+        const p = pkgs.find(p => p.name.toLowerCase() === x.packageName.toLowerCase());
+        const has = x.productAmount != null, num = v => Number(v) || 0;
+        return { pkgId: p?.id ?? null, name: x.packageName, taxPercent: Number(x.taxPercent) || 0, amount: Number(x.amount), amc: Number(x.amcAmount),
+          product: has ? num(x.productAmount) : Number(x.amount), cloud: num(x.cloudAmount), install: num(x.installAmount), amcc: num(x.amcChargeAmount) };
+      }),
+    };
+  } else if (!INV || INV.id) INV = blank();
+  else INV.sel = INV.sel.filter(x => x.pkgId == null || pkgs.some(p => p.id === x.pkgId));   // drop packages deleted since
   const inv = INV;
-  title(inv.id ? `Edit invoice #${inv.id}` : 'Invoice');
+  title(inv.id ? `Edit invoice #${inv.id}` : 'New invoice');
+  const STEPS = ['Customer & details', 'Packages', 'Preview & save'];
+
   view.innerHTML = `<div class="toolbar"><h2 class="grow" style="margin:0">${inv.id ? `Edit invoice #${inv.id}` : 'New invoice'}</h2>
-    <a class="btn" href="#/invoices">Saved Invoices</a></div>
-  <div class="inv-layout">
-    <div class="card grid" style="align-content:start">
-      <div class="form-grid">
-        <div class="full">
-          <label>Bill To — customer / clinic *</label>
-          <div class="billto-row">
-            <div class="picker"><input id="cq" autocomplete="off" placeholder="Search customer or clinic by name, mobile, contact person…" value="${esc(inv.clinic?.name)}"><div class="picker-list" id="cl" hidden></div></div>
-            <button type="button" class="btn" id="addClinic">+ Add customer</button>
-            <button type="button" class="btn" id="editClinic" ${inv.clinic?.id || inv.clinic?.customerId ? '' : 'hidden'}>Edit</button>
-          </div>
-          <div id="csel" class="muted" style="font-size:.85rem;margin-top:.3rem;white-space:pre-line"></div>
-        </div>
-        <label>Bill Date *<input type="date" id="bdate" value="${esc(inv.billDate)}"></label>
-      </div>
-      <div style="display:flex;justify-content:space-between;align-items:center"><b>Packages</b><button type="button" class="btn sm" id="addPkg">+ Add package</button></div>
-      <div class="table-wrap"><table class="pkg-table"><thead><tr><th></th><th>Package</th><th>Billing</th><th class="num">Amount ₹</th><th class="num">Discount ₹</th><th class="num">Tax %</th><th class="num">Tax ₹</th><th class="num">Final ₹</th><th class="num">AMC ₹</th><th></th></tr></thead>
-      <tbody id="pk"></tbody><tfoot id="pkt"></tfoot></table></div>
-      <div class="row-actions" style="justify-content:flex-end">
-        <button type="button" class="btn" id="newInv">New invoice</button>
-        <button type="button" class="btn" id="print">&#128424; Print / Save as PDF</button>
-        <button type="button" class="btn primary" id="saveInv">${inv.id ? 'Update invoice' : 'Save invoice'}</button>
-      </div>
+    <button type="button" class="btn" id="newInv">New invoice</button><a class="btn" href="#/invoices">Saved Invoices</a></div>
+  <div class="iw" id="iw">
+    <ol class="iw-steps">${STEPS.map((s, i) => `<li><button type="button" data-go="${i + 1}"><span class="iw-n">${i + 1}</span><span class="iw-l">${s}</span></button></li>`).join('')}</ol>
+    <div class="iw-body" id="iwBody"></div>
+    <div class="iw-foot">
+      <button type="button" class="btn" id="iwBack">‹ Back</button>
+      <div class="iw-tot" id="iwTot"></div>
+      <button type="button" class="btn primary" id="iwNext">Next ›</button>
     </div>
-    <div><div class="a4-wrap" id="a4wrap"><div class="a4-scale" id="a4src"></div></div></div>
   </div>`;
 
-  const preview = () => {
-    $('#a4src').innerHTML = letterheadHTML(inv);
-    const t = totals(inv.rows);
-    $('#pkt').innerHTML = `<tr><td class="c-chk"></td><td colspan="2" class="c-name">Total</td><td class="num" data-l="Amount ₹">${money(t.amount)}</td><td class="num" data-l="Discount ₹">${money(t.discount)}</td><td class="c-hide"></td><td class="num" data-l="Tax ₹">${money(t.tax)}</td><td class="num" data-l="Final ₹">${money(t.final)}</td><td class="num" data-l="AMC ₹">${money(t.amc)}</td><td class="c-hide"></td></tr>`;
-    scale();
+  // ---------- layout: the wizard fills the space under the header, panels scroll inside themselves
+  const fit = () => {
+    const w = $('#iw'); if (!w) return;
+    if (innerWidth < 900) { w.style.height = ''; return; }
+    let h = Math.max(460, innerHeight - (w.getBoundingClientRect().top + window.scrollY) - 14);
+    w.style.height = `${h}px`;
+    const over = document.documentElement.scrollHeight - innerHeight;   // page padding below the wizard
+    if (over > 0 && h - over >= 460) w.style.height = `${Math.floor(h - over - 1)}px`;
+    scaleA4();
   };
-  const scale = () => {
+  const scaleA4 = () => {
     const wrap = $('#a4wrap'), el = $('#a4src'); if (!wrap || !el) return;
     const a4 = el.firstElementChild; if (!a4) return;
-    const s = Math.min(1, (wrap.clientWidth - 24) / a4.offsetWidth);
+    const byW = (wrap.clientWidth - 24) / a4.offsetWidth;
+    const byH = innerWidth < 900 ? byW : (wrap.clientHeight - 24) / a4.offsetHeight;
+    const s = Math.min(1, byW, byH);
     el.style.transform = `scale(${s})`; el.style.height = `${a4.offsetHeight * s}px`; el.style.width = `${a4.offsetWidth}px`;
+    el.style.marginLeft = `${Math.max(0, (wrap.clientWidth - 24 - a4.offsetWidth * s) / 2)}px`;
   };
-  window.addEventListener('resize', scale);
-  cleanup = () => window.removeEventListener('resize', scale);
+  addEventListener('resize', fit);
+  cleanup = () => removeEventListener('resize', fit);
 
-  const drawRows = () => {
-    $('#pk').innerHTML = inv.rows.map((r, i) => { const k = calcRow(r); return `<tr data-i="${i}">
-      <td class="c-chk"><input type="checkbox" data-f="checked" ${r.checked ? 'checked' : ''} aria-label="Select"></td>
-      <td class="c-name"><input data-f="name" value="${esc(r.name)}" style="min-width:150px" aria-label="Package name"></td>
-      <td data-l="Billing"><select data-f="billingType">${CFG.billingTypes.map(b => `<option ${b === r.billingType ? 'selected' : ''}>${b}</option>`).join('')}</select></td>
-      <td class="num" data-l="Amount ₹"><input class="n" data-f="amount" type="number" min="0" step="0.01" inputmode="decimal" value="${r.amount || ''}" placeholder="0"></td>
-      <td class="num" data-l="Discount ₹"><input class="n" data-f="discount" type="number" min="0" step="0.01" inputmode="decimal" value="${r.discount || ''}" placeholder="0"></td>
-      <td class="num" data-l="Tax %"><input class="n" data-f="taxPercent" type="number" min="0" step="0.01" inputmode="decimal" value="${r.taxPercent ?? ''}" style="width:70px"></td>
-      <td class="num" data-l="Tax ₹" data-o="tax">${money(k.tax)}</td><td class="num" data-l="Final ₹" data-o="final">${money(k.final)}</td>
-      <td class="num" data-l="AMC ₹"><input class="n" data-f="amc" type="number" min="0" step="0.01" inputmode="decimal" value="${r.amc || ''}" placeholder="0"></td>
-      <td class="c-rm"><button type="button" class="btn sm danger" data-rm="${i}" title="Remove package">&times;</button></td></tr>`; }).join('');
-    $$('#pk tr').forEach(tr => {
-      const r = inv.rows[tr.dataset.i];
-      $$('[data-f]', tr).forEach(inp => {
-        const f = inp.dataset.f;
-        inp.addEventListener(inp.type === 'checkbox' || inp.tagName === 'SELECT' ? 'change' : 'input', () => {
-          if (f === 'checked') r.checked = inp.checked;
-          else {
-            r[f] = inp.type === 'number' ? (inp.value === '' ? 0 : Number(inp.value)) : inp.value;
-            if (!r.checked) { r.checked = true; $('[data-f="checked"]', tr).checked = true; }
-          }
-          const k = calcRow(r); $('[data-o="tax"]', tr).textContent = money(k.tax); $('[data-o="final"]', tr).textContent = money(k.final);
-          preview();
-        });
-      });
-      $('[data-f="name"]', tr).addEventListener('change', async e => {
-        const name = e.target.value.trim();
-        if (!name) { e.target.value = r.name || ''; return; }
-        if (r.pkgId) { try { await api('PUT', `/api/packages/${r.pkgId}`, { name }); toast('Package renamed'); } catch (err) { toast(err.message, true); } }
-      });
-    });
-    $$('[data-rm]').forEach(b => b.onclick = async () => {
-      const r = inv.rows[b.dataset.rm];
-      if (!await confirmBox(`Remove package "${r.name}"${r.pkgId ? ' from your package list' : ''}?`, 'Remove')) return;
-      if (r.pkgId) { try { await api('DELETE', `/api/packages/${r.pkgId}`); } catch (e) { return toast(e.message, true); } }
-      inv.rows.splice(b.dataset.rm, 1); drawRows(); preview();
-    });
+  const n0 = v => money(v).replace(/\.00$/, '');
+  const footTotals = () => {
+    const t = invTotals(invLines(inv));
+    $('#iwTot').innerHTML = inv.sel.length
+      ? `<span>${inv.sel.length} package${inv.sel.length > 1 ? 's' : ''}</span><span>Discount <b>₹${n0(t.discount)}</b></span><span>Payable <b class="iw-pay">₹${money(t.final)}</b></span><span>AMC / yr <b>₹${n0(t.amc)}</b></span>`
+      : '<span class="muted">No packages selected yet</span>';
   };
-  $('#addPkg').onclick = async () => {
-    const name = await promptBox('Add package', '', 'Package name'); if (!name) return;
-    try { const p = await api('POST', '/api/packages', { name }); inv.rows.push(newRow(p)); drawRows(); preview(); } catch (e) { toast(e.message, true); }
+  const check = step => {
+    if (step >= 2) {
+      if (!inv.clinic?.name) { toast('Select a customer', true); return 1; }
+      if (!inv.billDate) { toast('Enter the bill date', true); return 1; }
+      if (inv.startDate && inv.endDate && inv.endDate < inv.startDate) { toast('End date cannot be before start date', true); return 1; }
+    }
+    if (step >= 3 && !inv.sel.length) { toast('Select at least one package', true); return 2; }
+    return 0;
   };
-
-  // clinic picker
-  const showSel = () => {
-    const c = inv.clinic;
-    const lines = c?.customerId
-      ? [c.contactPerson && `Contact person: ${c.contactPerson}`, c.custAddress && `Address: ${c.custAddress}`, c.mobile && `Mobile: ${c.mobile}`, c.url && `URL: ${c.url}`,
-         (c.startDate || c.endDate) && `Period: ${fmtDate(c.startDate) || '…'} → ${fmtDate(c.endDate) || '…'}${c.duration ? ` (${c.duration})` : ''}`]
-      : [c?.address, c?.mobile && `Mobile: ${c.mobile}`];
-    $('#csel').textContent = c?.name ? lines.filter(Boolean).join('\n') || (c.id ? '' : 'Not in Customer Master — use “Add customer” to save details.') : '';
-    $('#editClinic').hidden = !(c?.id || c?.customerId);
+  const go = step => {
+    const bad = check(step); if (bad && bad < step) step = bad;
+    inv.step = step;
+    $$('.iw-steps li').forEach((li, i) => { li.className = i + 1 === step ? 'on' : i + 1 < step ? 'done' : ''; });
+    $('#iwBack').style.visibility = step === 1 ? 'hidden' : '';
+    $('#iwNext').textContent = step === 3 ? (inv.id ? 'Update invoice' : 'Save invoice') : 'Next ›';
+    [stepDetails, stepPackages, stepPreview][step - 1]();
+    footTotals(); fit(); setTimeout(fit, 60);   // again once the page header has settled
   };
-  const cq = $('#cq'), cl = $('#cl');
-  let hl = -1, matches = [];
-  const drawList = () => {
-    const q = cq.value.trim().toLowerCase();
-    matches = billTo().filter(c => !q || [c.name, c.mobile, c.address, c.contactPerson].some(x => (x || '').toLowerCase().includes(q))).slice(0, 50);
-    cl.innerHTML = matches.map((c, i) => `<div data-ci="${i}" class="${i === hl ? 'hl' : ''}"><b>${esc(c.name)} <span class="chip" style="font-size:.7em;font-weight:500">${c.kind}</span></b><small>${esc((c.customerId ? [c.contactPerson, c.mobile, c.custAddress] : [c.mobile, c.address]).filter(Boolean).join(' · '))}</small></div>`).join('')
-      + `<div data-add style="color:var(--brand2)">+ Add customer${q ? ` “${esc(cq.value.trim())}”` : ''}</div>`;
-    cl.hidden = false;
-    $$('[data-ci]', cl).forEach(d => d.onmousedown = e => { e.preventDefault(); pick(matches[d.dataset.ci]); });
-    $('[data-add]', cl).onmousedown = e => { e.preventDefault(); cl.hidden = true; addCustomer(cq.value.trim()); };
-  };
-  // Add or edit a Customer Master entry from here, then use it as Bill To.
-  const saveCust = saved => {
-    const i = custs.findIndex(x => x.id === saved.id); if (i >= 0) custs[i] = saved; else custs.push(saved);
-    custs.sort((a, b) => a.name.localeCompare(b.name));
-    pick(custEntry(saved));
-  };
-  const addCustomer = name => customerForm(name ? { name } : null, saveCust);
-  const pick = c => { inv.clinic = { ...c }; cq.value = c.name; cl.hidden = true; showSel(); preview(); };
-  cq.onfocus = () => { hl = -1; drawList(); };
-  cq.oninput = () => { hl = -1; inv.clinic = cq.value.trim() ? { id: null, name: cq.value.trim(), address: '', mobile: '' } : null; drawList(); showSel(); preview(); };
-  cq.onblur = () => setTimeout(() => cl.hidden = true, 150);
-  cq.onkeydown = e => {
-    if (e.key === 'ArrowDown') { hl = Math.min(hl + 1, matches.length - 1); drawList(); e.preventDefault(); }
-    else if (e.key === 'ArrowUp') { hl = Math.max(hl - 1, 0); drawList(); e.preventDefault(); }
-    else if (e.key === 'Enter' && hl >= 0) { pick(matches[hl]); e.preventDefault(); }
-    else if (e.key === 'Escape') cl.hidden = true;
-  };
-  const clinicForm = c => {
-    const m = modal(`<h3>${c?.id ? 'Edit clinic' : 'Add clinic'}</h3><form class="grid">
-      <label>Clinic / client name *<input name="name" required value="${esc(c?.name)}"></label>
-      <label>Address<textarea name="address" rows="3">${esc(c?.address)}</textarea></label>
-      <label>Mobile number<input name="mobile" type="tel" inputmode="tel" value="${esc(c?.mobile)}"></label>
-      <div class="modal-actions"><button type="button" class="btn" data-x>Cancel</button><button class="btn primary">Save clinic</button></div></form>`);
-    m.querySelector('[data-x]').onclick = closeModal;
-    m.querySelector('form').onsubmit = async e => {
-      e.preventDefault();
-      const body = { name: e.target.name.value, address: e.target.address.value, mobile: e.target.mobile.value };
-      try {
-        const saved = await api(c?.id ? 'PUT' : 'POST', c?.id ? `/api/clinics/${c.id}` : '/api/clinics', body);
-        const i = clinics.findIndex(x => x.id === saved.id); if (i >= 0) clinics[i] = saved; else clinics.push(saved);
-        clinics.sort((a, b) => a.name.localeCompare(b.name));
-        closeModal(); pick(saved); toast('Clinic saved');
-      } catch (err) { toast(err.message, true); }
-    };
-  };
-  $('#addClinic').onclick = () => addCustomer(inv.clinic && !inv.clinic.id && !inv.clinic.customerId ? inv.clinic.name : '');
-  $('#editClinic').onclick = () => {
-    const c = inv.clinic;
-    if (c?.customerId) { const cu = custs.find(x => x.id === c.customerId); if (cu) customerForm(cu, saveCust); }
-    else clinicForm(clinics.find(x => x.id === c?.id) || c);
-  };
-  $('#bdate').onchange = e => { inv.billDate = e.target.value; preview(); };
-
+  $$('[data-go]').forEach(b => b.onclick = () => go(Number(b.dataset.go)));
+  $('#iwBack').onclick = () => go(inv.step - 1);
+  $('#iwNext').onclick = () => inv.step < 3 ? go(inv.step + 1) : save();
   $('#newInv').onclick = () => { INV = null; if (location.hash === '#/invoice') router(); else location.hash = '#/invoice'; };
-  $('#print').onclick = () => printLetterhead(inv);
-  $('#saveInv').onclick = async () => {
-    const items = inv.rows.filter(r => r.checked).map(r => ({ packageName: r.name || 'Package', billingType: r.billingType, amount: r2(r.amount), discount: r2(r.discount), taxPercent: Number(r.taxPercent) || 0, amcAmount: r2(r.amc) }));
-    if (!inv.clinic?.name) return toast('Select a clinic', true);
-    if (!inv.billDate) return toast('Enter the bill date', true);
-    if (!items.length) return toast('Select at least one package', true);
-    const body = { clinicId: inv.clinic.id || null, clinicName: inv.clinic.name, clinicAddress: inv.clinic.address || '', clinicMobile: inv.clinic.mobile || '', billDate: inv.billDate, items };
-    const btn = $('#saveInv'); btn.disabled = true;
+
+  // ---------- step 1: customer (left) + invoice details (right)
+  function stepDetails() {
+    const c = inv.clinic;
+    $('#iwBody').innerHTML = `<div class="iw-2 iw-d">
+      <section class="iw-card">
+        <header><b>Customer</b><div class="row-actions"><button type="button" class="btn sm" id="editClinic" ${c?.id || c?.customerId ? '' : 'hidden'}>Edit</button><button type="button" class="btn sm" id="addClinic">+ Add customer</button></div></header>
+        <div class="picker"><input id="cq" autocomplete="off" placeholder="Search customer by name, mobile, contact person…" value="${esc(c?.name)}"><div class="picker-list" id="cl" hidden></div></div>
+        <div id="csel" class="iw-cust"></div>
+      </section>
+      <section class="iw-card">
+        <header><b>Invoice details</b><span class="muted">${inv.id ? `Invoice #${inv.id}` : 'New invoice'}</span></header>
+        <div class="iw-form">
+          <label class="iw-c1">Bill date *<input type="date" id="bdate" value="${esc(inv.billDate)}"></label>
+          <div class="iw-fld iw-c2"><span>Type *</span><div class="iw-seg" id="edSeg">${EDITIONS.map(e => `<button type="button" data-ed="${e}" class="${e === inv.edition ? 'on' : ''}">${e === 'Windows' ? 'Windows (exe)' : e}</button>`).join('')}</div></div>
+          <label>Billing<select id="billing">${CFG.billingTypes.map(b => `<option ${b === inv.billingType ? 'selected' : ''}>${b}</option>`).join('')}</select></label>
+          <label>Package start date<input type="date" id="sdate" value="${esc(inv.startDate)}"></label>
+          <label><span>Package end date <small class="muted">(auto)</small></span><input type="date" id="edate" value="${esc(inv.endDate)}" min="${esc(inv.startDate)}"></label>
+        </div>
+        <p class="muted iw-hint">End date = Start date + Billing period (Monthly 1, Quarterly 3, Half-yearly 6, Yearly or One time 12 months). You can still change it.</p>
+      </section></div>`;
+    const showSel = () => {
+      const c = inv.clinic;
+      const rows = c?.customerId
+        ? [['Contact person', c.contactPerson], ['Mobile', c.mobile], ['Address', c.custAddress], ['URL', c.url],
+           (c.startDate || c.endDate) && ['Customer period', `${fmtDate(c.startDate) || '…'} → ${fmtDate(c.endDate) || '…'}${c.duration ? ` (${c.duration})` : ''}`]]
+        : [['Address', c?.address], ['Mobile', c?.mobile]];
+      $('#csel').innerHTML = !c?.name ? '<div class="iw-empty">Search and pick a customer, or add a new one.</div>'
+        : `<div class="iw-cname">${esc(c.name)}<span class="chip">${c.customerId ? 'Customer' : c.id ? 'Clinic' : 'Not saved'}</span></div>
+           <dl>${rows.filter(r => r && r[1]).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('')}</dl>
+           ${!c.id && !c.customerId ? '<div class="muted" style="font-size:.7rem">Not in Customer Master — use “+ Add customer” to save the details.</div>' : ''}`;
+      $('#editClinic').hidden = !(c?.id || c?.customerId);
+    };
+    const cq = $('#cq'), cl = $('#cl');
+    let hl = -1, matches = [];
+    const drawList = () => {
+      const q = cq.value.trim().toLowerCase();
+      matches = billTo().filter(c => !q || [c.name, c.mobile, c.address, c.contactPerson].some(x => (x || '').toLowerCase().includes(q))).slice(0, 50);
+      cl.innerHTML = matches.map((c, i) => `<div data-ci="${i}" class="${i === hl ? 'hl' : ''}"><b>${esc(c.name)} <span class="chip" style="font-size:.7em;font-weight:500">${c.kind}</span></b><small>${esc((c.customerId ? [c.contactPerson, c.mobile, c.custAddress] : [c.mobile, c.address]).filter(Boolean).join(' · '))}</small></div>`).join('')
+        + `<div data-add style="color:var(--brand2)">+ Add customer${q ? ` “${esc(cq.value.trim())}”` : ''}</div>`;
+      cl.hidden = false;
+      $$('[data-ci]', cl).forEach(d => d.onmousedown = e => { e.preventDefault(); pick(matches[d.dataset.ci]); });
+      $('[data-add]', cl).onmousedown = e => { e.preventDefault(); cl.hidden = true; addCustomer(cq.value.trim()); };
+    };
+    const saveCust = saved => {
+      const i = custs.findIndex(x => x.id === saved.id); if (i >= 0) custs[i] = saved; else custs.push(saved);
+      custs.sort((a, b) => a.name.localeCompare(b.name));
+      pick(custEntry(saved));
+    };
+    const addCustomer = name => customerForm(name ? { name } : null, saveCust);
+    const pick = c => {
+      inv.clinic = { ...c }; cq.value = c.name; cl.hidden = true;
+      if (c.startDate) { inv.startDate = c.startDate; $('#sdate').value = c.startDate; inv.endDate = c.endDate || inv.endDate; $('#edate').value = inv.endDate || ''; }
+      showSel();
+    };
+    cq.onfocus = () => { hl = -1; drawList(); };
+    cq.oninput = () => { hl = -1; inv.clinic = cq.value.trim() ? { id: null, name: cq.value.trim(), address: '', mobile: '' } : null; drawList(); showSel(); };
+    cq.onblur = () => setTimeout(() => cl.hidden = true, 150);
+    cq.onkeydown = e => {
+      if (e.key === 'ArrowDown') { hl = Math.min(hl + 1, matches.length - 1); drawList(); e.preventDefault(); }
+      else if (e.key === 'ArrowUp') { hl = Math.max(hl - 1, 0); drawList(); e.preventDefault(); }
+      else if (e.key === 'Enter' && hl >= 0) { pick(matches[hl]); e.preventDefault(); }
+      else if (e.key === 'Escape') cl.hidden = true;
+    };
+    const clinicForm = c => {
+      const m = modal(`<h3>${c?.id ? 'Edit clinic' : 'Add clinic'}</h3><form class="grid">
+        <label>Clinic / client name *<input name="name" required value="${esc(c?.name)}"></label>
+        <label>Address<textarea name="address" rows="3">${esc(c?.address)}</textarea></label>
+        <label>Mobile number<input name="mobile" type="tel" inputmode="tel" value="${esc(c?.mobile)}"></label>
+        <div class="modal-actions"><button type="button" class="btn" data-x>Cancel</button><button class="btn primary">Save clinic</button></div></form>`);
+      m.querySelector('[data-x]').onclick = closeModal;
+      m.querySelector('form').onsubmit = async e => {
+        e.preventDefault();
+        const body = { name: e.target.name.value, address: e.target.address.value, mobile: e.target.mobile.value };
+        try {
+          const saved = await api(c?.id ? 'PUT' : 'POST', c?.id ? `/api/clinics/${c.id}` : '/api/clinics', body);
+          const i = clinics.findIndex(x => x.id === saved.id); if (i >= 0) clinics[i] = saved; else clinics.push(saved);
+          clinics.sort((a, b) => a.name.localeCompare(b.name));
+          closeModal(); pick({ ...saved, kind: 'Clinic' }); toast('Clinic saved');
+        } catch (err) { toast(err.message, true); }
+      };
+    };
+    $('#addClinic').onclick = () => addCustomer(inv.clinic && !inv.clinic.id && !inv.clinic.customerId ? inv.clinic.name : '');
+    $('#editClinic').onclick = () => {
+      const c = inv.clinic;
+      if (c?.customerId) { const cu = custs.find(x => x.id === c.customerId); if (cu) customerForm(cu, saveCust); }
+      else clinicForm(clinics.find(x => x.id === c?.id) || c);
+    };
+    const fillEnd = () => {
+      if (!inv.startDate) return;
+      inv.endDate = endAfterMonths(inv.startDate, PERIOD_MONTHS[inv.billingType] || 12);
+      $('#edate').value = inv.endDate; $('#edate').min = inv.startDate;
+    };
+    $('#bdate').onchange = e => { inv.billDate = e.target.value; };
+    $('#sdate').onchange = e => { inv.startDate = e.target.value; fillEnd(); };
+    $('#edate').onchange = e => { inv.endDate = e.target.value; };
+    $('#billing').onchange = e => { inv.billingType = e.target.value; fillEnd(); };
+    $$('#edSeg button').forEach(b => b.onclick = () => { setEdition(b.dataset.ed); $$('#edSeg button').forEach(x => x.classList.toggle('on', x === b)); });
+    showSel();
+  }
+  // Web / Windows re-prices every selected package from Package Master.
+  const setEdition = ed => {
+    if (ed === inv.edition) return;
+    inv.edition = ed;
+    inv.sel = inv.sel.map(x => { const p = pkgs.find(p => p.id === x.pkgId); return p ? selItem(p, ed) : x; });
+    footTotals();
+  };
+
+  // ---------- step 2: pick packages (left) + selected, discount and totals (right)
+  function stepPackages() {
+    $('#iwBody').innerHTML = `<div class="iw-2 iw-pk">
+      <section class="iw-card">
+        <header><b>Select packages</b>
+          <div class="iw-seg sm" id="edSeg2">${EDITIONS.map(e => `<button type="button" data-ed="${e}" class="${e === inv.edition ? 'on' : ''}">${e}</button>`).join('')}</div></header>
+        <div class="iw-pick-tools"><label class="pkl-search"><svg class="ic" aria-hidden="true"><use href="#i-search"/></svg><input id="pq" type="search" placeholder="Search packages" aria-label="Search packages"></label>
+          <label class="iw-all"><input type="checkbox" id="pAll"> Select all</label></div>
+        <div class="iw-plist" id="plist"></div>
+        <div class="iw-pfoot"><span class="muted">Prices from Package Master.</span><button type="button" class="btn sm" id="addPkg">+ New package</button></div>
+      </section>
+      <section class="iw-card">
+        <header><b>Selected <span id="selN"></span></b><span class="muted">${esc(inv.edition)} · ${esc(inv.billingType)}</span></header>
+        <div class="iw-sel" id="selTbl"></div>
+      </section>
+      <section class="iw-card iw-right">
+        <header><b>Common discount</b></header>
+        <div class="iw-disc">
+          <div class="iw-seg sm" id="dSeg"><button type="button" data-dt="amount" class="${inv.disc.type === 'amount' ? 'on' : ''}">₹</button><button type="button" data-dt="percent" class="${inv.disc.type === 'percent' ? 'on' : ''}">%</button></div>
+          <input id="dVal" type="number" min="0" step="0.01" inputmode="decimal" value="${inv.disc.value || ''}" placeholder="Max ${MAX_DISC_PCT}%" aria-label="Common discount (max ${MAX_DISC_PCT}%)">
+        </div>
+        <p class="iw-hint muted" id="dHint">Up to ${MAX_DISC_PCT}% of the sub total.</p>
+        <div class="iw-sum" id="sumBox"></div>
+      </section></div>`;
+    const isSel = p => inv.sel.some(x => x.pkgId === p.id);
+    const drawList = () => {
+      const q = $('#pq').value.trim().toLowerCase();
+      const list = pkgs.filter(p => !q || p.name.toLowerCase().includes(q));
+      $('#plist').innerHTML = list.length ? list.map(p => { const pr = editionPrice(p, inv.edition); return `<label class="iw-p ${isSel(p) ? 'on' : ''}">
+        <input type="checkbox" data-p="${p.id}" ${isSel(p) ? 'checked' : ''}><span class="iw-pn">${esc(p.name)}</span>
+        <span class="iw-pp"><b>₹${n0(pr.amount)}</b><small>AMC ₹${n0(pr.amc)}/yr</small></span></label>`; }).join('')
+        : `<div class="iw-empty">${pkgs.length ? 'No packages match.' : 'No active packages. Add them in Package Master.'}</div>`;
+      $('#pAll').checked = pkgs.length > 0 && pkgs.every(isSel);
+    };
+    const drawSel = () => {
+      const lines = invLines(inv), t = invTotals(lines);
+      $('#selN').textContent = inv.sel.length ? `(${inv.sel.length})` : '';
+      const parts = partsOf(inv.edition);
+      $('#selTbl').innerHTML = lines.length ? `<table><thead><tr><th>Package</th>${parts.map(([, l]) => `<th class="r">${l} ₹</th>`).join('')}<th class="r">Amount ₹</th><th class="r">Disc ₹</th><th class="r">Final ₹</th><th class="r">Tax</th><th class="r">AMC / yr ₹</th><th></th></tr></thead><tbody>
+        ${lines.map((r, i) => `<tr><td>${esc(r.name)}</td>
+          ${parts.map(([k, l]) => `<td class="r"><input data-i="${i}" data-k="${k}" type="number" min="0" step="0.01" value="${r[k] || ''}" placeholder="0" aria-label="${l} for ${esc(r.name)}"></td>`).join('')}
+          <td class="r c-amt">${n0(r.amount)}</td>
+          <td class="r muted c-disc">${n0(r.discount)}</td><td class="r iw-fin c-fin">${n0(r.amount - r.discount)}</td><td class="r muted">${r.taxPercent}%</td>
+          <td class="r"><input data-i="${i}" data-k="amc" type="number" min="0" step="0.01" value="${r.amc || ''}" placeholder="0" aria-label="AMC for ${esc(r.name)}"></td>
+          <td><button type="button" class="iw-x" data-rm="${i}" title="Remove" aria-label="Remove ${esc(r.name)}">&times;</button></td></tr>`).join('')}</tbody></table>`
+        : '<div class="iw-empty">Tick packages on the left to add them here.</div>';
+      $('#sumBox').innerHTML = `<div><span>Sub total</span><b>₹ ${money(t.amount)}</b></div>
+        <div><span>Discount${inv.disc.type === 'percent' && Number(inv.disc.value) ? ` (${Number(inv.disc.value)}%)` : ''}</span><b>− ₹ ${money(t.discount)}</b></div>
+        <div><span>Tax</span><b>₹ ${money(t.tax)}</b></div>
+        <div class="g"><span>Amount payable</span><b>₹ ${money(t.final)}</b></div>
+        <div class="a"><span>AMC / Cloud per year</span><b>₹ ${money(t.amc)}</b></div>`;
+      footTotals();
+    };
+    const toggle = (p, on) => {
+      if (on && !isSel(p)) inv.sel.push(selItem(p, inv.edition));
+      if (!on) inv.sel = inv.sel.filter(x => x.pkgId !== p.id);
+    };
+    $('#plist').onchange = e => { const p = pkgs.find(x => x.id == e.target.dataset.p); if (!p) return; toggle(p, e.target.checked); drawList(); drawSel(); };
+    $('#pAll').onchange = e => { pkgs.forEach(p => toggle(p, e.target.checked)); drawList(); drawSel(); };
+    $('#pq').oninput = drawList;
+    $('#selTbl').oninput = e => {
+      const t = e.target, k = t.dataset.k; if (!k) return;
+      const x = inv.sel[t.dataset.i], v = t.value === '' ? 0 : Number(t.value);
+      // the yearly renewal follows the cloud / AMC charge while the two were the same
+      const renew = inv.edition === 'Windows' ? 'amcc' : 'cloud';
+      if (k === renew && r2(x.amc) === r2(x[k])) {
+        x.amc = v; const a = $(`#selTbl input[data-i="${t.dataset.i}"][data-k="amc"]`); if (a) a.value = v || '';
+      }
+      x[k] = v;
+      if (k !== 'amc') x.amount = partSum(x, inv.edition);
+      const lines = invLines(inv), t2 = invTotals(lines);
+      $$('#selTbl tbody tr').forEach((tr, i) => {
+        tr.querySelector('.c-amt').textContent = n0(lines[i].amount);
+        tr.querySelector('.c-disc').textContent = n0(lines[i].discount);
+        tr.querySelector('.c-fin').textContent = n0(lines[i].amount - lines[i].discount);
+      });
+      $('#sumBox .g b').textContent = `₹ ${money(t2.final)}`;
+      $('#sumBox').children[0].lastElementChild.textContent = `₹ ${money(t2.amount)}`;
+      $('#sumBox').children[1].lastElementChild.textContent = `− ₹ ${money(t2.discount)}`;
+      $('#sumBox').children[2].lastElementChild.textContent = `₹ ${money(t2.tax)}`;
+      $('#sumBox .a b').textContent = `₹ ${money(t2.amc)}`;
+      footTotals();
+    };
+    $('#selTbl').onclick = e => { const b = e.target.closest('[data-rm]'); if (!b) return; inv.sel.splice(b.dataset.rm, 1); drawList(); drawSel(); };
+    $$('#dSeg button').forEach(b => b.onclick = () => {
+      inv.disc.type = b.dataset.dt; $$('#dSeg button').forEach(x => x.classList.toggle('on', x === b));
+      clampDisc(); drawSel();
+    });
+    // keep the common discount within 50%: of the sub total in ₹, or the % itself
+    const discMax = () => inv.disc.type === 'percent' ? MAX_DISC_PCT
+      : r2(inv.sel.reduce((a, x) => a + (Number(x.amount) || 0), 0) * MAX_DISC_PCT / 100);
+    const clampDisc = () => {
+      const el = $('#dVal'), max = discMax(); el.max = max;
+      let v = el.value === '' ? 0 : Number(el.value);
+      if (!(v >= 0)) v = 0;
+      if (v > max) { v = max; el.value = max || ''; }
+      inv.disc.value = v;
+      $('#dHint').textContent = inv.disc.type === 'percent' ? `Up to ${MAX_DISC_PCT}%.` : `Up to ₹${n0(max)} (${MAX_DISC_PCT}% of the sub total).`;
+    };
+    $('#dVal').oninput = () => { clampDisc(); drawSel(); };
+    $('#dVal').onblur = () => { if (Number($('#dVal').value) > discMax()) { clampDisc(); drawSel(); } };
+    $$('#edSeg2 button').forEach(b => b.onclick = () => { setEdition(b.dataset.ed); stepPackages(); });
+    $('#addPkg').onclick = () => packageForm(null, p => { if (p.isActive) { pkgs.push(p); toggle(p, true); } drawList(); drawSel(); });
+    drawList(); drawSel();
+  }
+
+  // ---------- step 3: A4 preview (left) + summary and actions (right)
+  function stepPreview() {
+    const t = invTotals(invLines(inv)), c = inv.clinic || {};
+    $('#iwBody').innerHTML = `<div class="iw-pv">
+      <div class="a4-wrap" id="a4wrap"><div class="a4-scale" id="a4src">${letterheadHTML(inv)}</div></div>
+      <section class="iw-card">
+        <header><b>Summary</b><span class="muted">${inv.id ? `Invoice #${inv.id}` : 'Not saved yet'}</span></header>
+        <dl class="iw-dl">
+          <dt>Customer</dt><dd>${esc(c.name || '—')}</dd>
+          <dt>Bill date</dt><dd>${fmtDate(inv.billDate)}</dd>
+          <dt>Type</dt><dd>${esc(inv.edition)} · ${esc(inv.billingType)}</dd>
+          <dt>Period</dt><dd>${inv.startDate || inv.endDate ? `${fmtDate(inv.startDate) || '…'} → ${fmtDate(inv.endDate) || '…'}` : '—'}</dd>
+          <dt>Packages</dt><dd>${inv.sel.map(x => esc(x.name)).join(', ')}</dd>
+        </dl>
+        <div class="iw-sum">
+          <div><span>Sub total</span><b>₹ ${money(t.amount)}</b></div>
+          <div><span>Discount</span><b>− ₹ ${money(t.discount)}</b></div>
+          <div><span>Tax</span><b>₹ ${money(t.tax)}</b></div>
+          <div class="g"><span>Amount payable</span><b>₹ ${money(t.final)}</b></div>
+          <div class="a"><span>AMC / Cloud per year</span><b>₹ ${money(t.amc)}</b></div>
+        </div>
+        <div class="iw-acts"><button type="button" class="btn" id="print">&#128424; Print / Save as PDF</button></div>
+      </section></div>`;
+    $('#print').onclick = () => printLetterhead(inv);
+    const img = $('#a4src img'); if (img && !img.complete) img.onload = scaleA4;
+  }
+
+  async function save() {
+    if (check(3)) return go(check(3));
+    const lines = invLines(inv);
+    const body = {
+      clinicId: inv.clinic.id || null, clinicName: inv.clinic.name, clinicAddress: inv.clinic.address || '', clinicMobile: inv.clinic.mobile || '',
+      billDate: inv.billDate, startDate: inv.startDate || null, endDate: inv.endDate || null, edition: inv.edition, billingType: inv.billingType,
+      discountType: inv.disc.type, discountValue: Number(inv.disc.value) || 0,
+      items: lines.map(r => ({ packageName: r.name || 'Package', edition: inv.edition, billingType: inv.billingType, amount: r.amount, discount: r.discount,
+        taxPercent: Number(r.taxPercent) || 0, amcAmount: r.amc,
+        productAmount: r2(r.product || 0),
+        ...(inv.edition === 'Windows' ? { installAmount: r2(r.install || 0), amcChargeAmount: r2(r.amcc || 0) } : { cloudAmount: r2(r.cloud || 0) }) })),
+    };
+    const btn = $('#iwNext'); btn.disabled = true;
     try {
       const saved = await api(inv.id ? 'PUT' : 'POST', inv.id ? `/api/invoices/${inv.id}` : '/api/invoices', body);
       toast(inv.id ? 'Invoice updated' : 'Invoice saved');
-      inv.id = saved.id; location.hash = `#/invoice/${saved.id}`;
+      inv.id = saved.id; inv.step = 3; location.hash = `#/invoice/${saved.id}`;
     } catch (e) { toast(e.message, true); } finally { btn.disabled = false; }
-  };
-  drawRows(); showSel(); preview();
-  const img = $('#a4src img'); if (img && !img.complete) img.onload = scale;
+  }
+
+  go(id ? (action === 'print' ? 3 : inv.step || 1) : inv.step || 1);
   if (action === 'print') setTimeout(() => printLetterhead(inv), 300);
 }
 

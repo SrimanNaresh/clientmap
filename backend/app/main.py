@@ -1468,36 +1468,151 @@ def delete_clinic(cid: int, uid: int = Depends(current_user)):
 # ---------------------------------------------------------------- packages
 class PackageIn(BaseModel):
     name: str
+    description: Optional[str] = None
+    cost: Optional[float] = None
+    webCloud: Optional[float] = None
+    winInstall: Optional[float] = None
+    winAmc: Optional[float] = None
+    taxPercent: Optional[float] = None
+    isActive: Optional[bool] = None
+
+
+def _pkg_out(r):
+    return {
+        "id": r["Id"], "name": r["Name"], "description": r["Description"] or "",
+        "cost": float(r["WebCost"]), "webCloud": float(r["WebCloud"]),
+        "winInstall": float(r["WinInstall"]), "winAmc": float(r["WinAmc"]),
+        "taxPercent": float(r["TaxPercent"]), "isActive": bool(r["IsActive"]),
+    }
+
+
+def _pkg_fields(body: PackageIn) -> dict:
+    """Column -> value for every field the request sent (the invoice screen renames with just a name)."""
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Package name is required")
+    f = {"Name": name[:200]}
+    if body.description is not None:
+        f["Description"] = body.description.strip()[:500] or None
+    for key, col, label, hi in (
+        ("cost", "WebCost", "Cost", 1e11), ("webCloud", "WebCloud", "Web cloud", 1e11),
+        ("winInstall", "WinInstall", "Installation", 1e11),
+        ("winAmc", "WinAmc", "AMC", 1e11), ("taxPercent", "TaxPercent", "Tax %", 100),
+    ):
+        v = getattr(body, key)
+        if v is not None:
+            if not (0 <= v <= hi):
+                raise HTTPException(400, f"{label} cannot be negative" if v < 0 else f"{label} is too large")
+            f[col] = _d(v)
+    if body.isActive is not None:
+        f["IsActive"] = 1 if body.isActive else 0
+    if "WebCost" in f:
+        f["WinCost"] = f["WebCost"]
+    return f
 
 
 @app.get("/api/packages")
-def list_packages(uid: int = Depends(current_user)):
-    rows = db.query("SELECT Id,Name FROM Packages WHERE UserId=%s AND IsDeleted=0 ORDER BY SortOrder,Id", (uid,))
+def list_packages(all: bool = False, uid: int = Depends(current_user)):
+    """Active packages for the invoice; all=1 also returns inactive ones (Package Master)."""
+    sql = "SELECT * FROM Packages WHERE UserId=%s AND IsDeleted=0" + ("" if all else " AND IsActive=1") + " ORDER BY SortOrder,Id"
+    rows = db.query(sql, (uid,))
     if not rows and not db.query("SELECT TOP 1 Id FROM Packages WHERE UserId=%s", (uid,), one=True):
         for i, n in enumerate(DEFAULT_PACKAGES):
             db.execute("INSERT INTO Packages(UserId,Name,SortOrder) VALUES(%s,%s,%s)", (uid, n, i))
-        rows = db.query("SELECT Id,Name FROM Packages WHERE UserId=%s AND IsDeleted=0 ORDER BY SortOrder,Id", (uid,))
-    return [{"id": r["Id"], "name": r["Name"]} for r in rows]
+        rows = db.query(sql, (uid,))
+    return [_pkg_out(r) for r in rows]
+
+
+def _pkg_dupe(uid, name, pid=None):
+    if db.query("SELECT TOP 1 Id FROM Packages WHERE UserId=%s AND IsDeleted=0 AND Name=%s AND Id<>%s",
+                (uid, name, pid or 0), one=True):
+        raise HTTPException(400, f'A package named "{name}" already exists')
 
 
 @app.post("/api/packages")
 def add_package(body: PackageIn, uid: int = Depends(current_user)):
-    if not body.name.strip():
-        raise HTTPException(400, "Package name is required")
+    f = _pkg_fields(body)
+    _pkg_dupe(uid, f["Name"])
+    cols = list(f)
     r = db.execute(
-        "INSERT INTO Packages(UserId,Name,SortOrder) OUTPUT INSERTED.Id,INSERTED.Name "
-        "VALUES(%s,%s,(SELECT ISNULL(MAX(SortOrder),0)+1 FROM Packages WHERE UserId=%s))",
-        (uid, body.name.strip(), uid),
+        f"INSERT INTO Packages(UserId,{','.join(cols)},SortOrder) OUTPUT INSERTED.* "
+        f"VALUES(%s,{','.join(['%s'] * len(cols))},(SELECT ISNULL(MAX(SortOrder),0)+1 FROM Packages WHERE UserId=%s))",
+        (uid, *f.values(), uid),
     )
-    return {"id": r["Id"], "name": r["Name"]}
+    return _pkg_out(r)
 
 
 @app.put("/api/packages/{pid}")
-def rename_package(pid: int, body: PackageIn, uid: int = Depends(current_user)):
-    if not body.name.strip():
-        raise HTTPException(400, "Package name is required")
-    db.execute("UPDATE Packages SET Name=%s WHERE Id=%s AND UserId=%s", (body.name.strip(), pid, uid))
-    return {"id": pid, "name": body.name.strip()}
+def update_package(pid: int, body: PackageIn, uid: int = Depends(current_user)):
+    f = _pkg_fields(body)
+    _pkg_dupe(uid, f["Name"], pid)
+    r = db.execute(
+        f"UPDATE Packages SET {','.join(c + '=%s' for c in f)} OUTPUT INSERTED.* WHERE Id=%s AND UserId=%s AND IsDeleted=0",
+        (*f.values(), pid, uid),
+    )
+    if not r:
+        raise HTTPException(404, "Package not found")
+    return _pkg_out(r)
+
+
+class PackageBulkItem(PackageIn):
+    id: Optional[int] = None
+
+
+class PackageBulkIn(BaseModel):
+    items: List[PackageBulkItem]
+
+
+@app.post("/api/packages/bulk")
+def bulk_save_packages(body: PackageBulkIn, uid: int = Depends(current_user)):
+    """Save many packages at once (id = update, no id = new). All or nothing."""
+    if not body.items:
+        raise HTTPException(400, "Nothing to save")
+    if len(body.items) > 500:
+        raise HTTPException(400, "Too many packages in one save")
+    work, seen = [], {}
+    for n, it in enumerate(body.items, 1):
+        try:
+            f = _pkg_fields(it)
+        except HTTPException as e:
+            raise HTTPException(400, f"Row {n}: {e.detail}")
+        key = f["Name"].lower()
+        if key in seen:
+            raise HTTPException(400, f'"{f["Name"]}" appears twice (rows {seen[key]} and {n})')
+        seen[key] = n
+        work.append((it.id, f))
+    # a name already used by a package that is not part of this save
+    ids = [i for i, _ in work if i]
+    others = db.query(
+        "SELECT Id,Name FROM Packages WHERE UserId=%s AND IsDeleted=0", (uid,)
+    )
+    taken = {r["Name"].lower(): r["Name"] for r in others if r["Id"] not in ids}
+    for _, f in work:
+        if f["Name"].lower() in taken:
+            raise HTTPException(400, f'A package named "{taken[f["Name"].lower()]}" already exists')
+    out = []
+    with db.conn() as c:
+        cur = c.cursor(as_dict=True)
+        for pid, f in work:
+            if pid:
+                cur.execute(
+                    f"UPDATE Packages SET {','.join(k + '=%s' for k in f)} OUTPUT INSERTED.* "
+                    "WHERE Id=%s AND UserId=%s AND IsDeleted=0",
+                    (*f.values(), pid, uid),
+                )
+                r = cur.fetchone()
+                if not r:
+                    raise HTTPException(404, f'Package "{f["Name"]}" was not found (it may have been deleted)')
+            else:
+                cols = list(f)
+                cur.execute(
+                    f"INSERT INTO Packages(UserId,{','.join(cols)},SortOrder) OUTPUT INSERTED.* "
+                    f"VALUES(%s,{','.join(['%s'] * len(cols))},(SELECT ISNULL(MAX(SortOrder),0)+1 FROM Packages WHERE UserId=%s))",
+                    (uid, *f.values(), uid),
+                )
+                r = cur.fetchone()
+            out.append(_pkg_out(r))
+    return out
 
 
 @app.delete("/api/packages/{pid}")
@@ -1683,13 +1798,38 @@ def remove_duration(did: int, uid: int = Depends(current_user)):
 
 
 # ---------------------------------------------------------------- invoices
+EDITIONS = ("Web", "Windows")
+
+
 class InvItem(BaseModel):
     packageName: str
+    edition: Optional[str] = None
     billingType: str = "One time"
     amount: float = 0
     discount: float = 0
     taxPercent: float = 0
     amcAmount: float = 0
+    # optional split of amount: Web = product + cloud, Windows = product + install + amcCharge
+    productAmount: Optional[float] = None
+    cloudAmount: Optional[float] = None
+    installAmount: Optional[float] = None
+    amcChargeAmount: Optional[float] = None
+
+
+SPLIT_FIELDS = ("productAmount", "cloudAmount", "installAmount", "amcChargeAmount")
+
+
+def _split(it: InvItem):
+    """The line's split as Decimals (None where not given); refuses a split that does not add up to the amount."""
+    parts = [getattr(it, f) for f in SPLIT_FIELDS]
+    if all(p is None for p in parts):
+        return (None, None, None, None)
+    vals = [_d(p) if p is not None else None for p in parts]
+    if any(v is not None and v < 0 for v in vals):
+        raise HTTPException(400, f'Prices for "{it.packageName}" cannot be negative')
+    if abs(sum(v for v in vals if v is not None) - _d(it.amount)) > Decimal("0.01"):
+        raise HTTPException(400, f'Price split for "{it.packageName}" does not add up to its amount')
+    return tuple(vals)
 
 
 class InvoiceIn(BaseModel):
@@ -1699,6 +1839,12 @@ class InvoiceIn(BaseModel):
     clinicMobile: Optional[str] = None
     billDate: dt.date
     items: List[InvItem]
+    startDate: Optional[dt.date] = None
+    endDate: Optional[dt.date] = None
+    edition: Optional[str] = None
+    billingType: Optional[str] = None
+    discountType: Optional[str] = None   # "amount" or "percent"; the per-item discounts already carry its share
+    discountValue: Optional[float] = None
 
 
 def _d(v) -> Decimal:
@@ -1712,7 +1858,8 @@ def _calc(items: List[InvItem]):
         tax = ((a - disc) * pct / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         fin = a - disc + tax
         bt = it.billingType if it.billingType in BILLING_TYPES else "One time"
-        rows.append((it.packageName.strip()[:200], bt, a, disc, pct, tax, fin, amc, i))
+        ed = it.edition if it.edition in EDITIONS else None
+        rows.append((it.packageName.strip()[:200], ed, bt, a, disc, pct, tax, fin, amc, i, *_split(it)))
         tot["a"] += a
         tot["d"] += disc
         tot["t"] += tax
@@ -1721,29 +1868,48 @@ def _calc(items: List[InvItem]):
     return rows, tot
 
 
+MAX_DISC_PCT = 50   # an invoice's discount may not go above 50% of its sub total
+
+
 def _save_invoice(uid, body: InvoiceIn, inv_id=None):
     if not body.clinicName.strip():
         raise HTTPException(400, "Select a clinic")
     if not body.items:
         raise HTTPException(400, "Select at least one package")
+    if body.startDate and body.endDate and body.endDate < body.startDate:
+        raise HTTPException(400, "End date cannot be before start date")
+    dtype = body.discountType if body.discountType in ("amount", "percent") else None
+    dval = _d(body.discountValue) if dtype and body.discountValue else None
+    if dval is not None and (dval < 0 or (dtype == "percent" and dval > MAX_DISC_PCT)):
+        raise HTTPException(400, f"Discount must be between 0 and {MAX_DISC_PCT}%" if dtype == "percent" else "Discount cannot be negative")
+    for it in body.items:
+        if _d(it.discount) > _d(it.amount):
+            raise HTTPException(400, f'Discount on "{it.packageName}" is more than its amount')
+    sub = sum((_d(it.amount) for it in body.items), Decimal(0))
+    if sum((_d(it.discount) for it in body.items), Decimal(0)) > sub * MAX_DISC_PCT / 100 + Decimal("0.01"):
+        raise HTTPException(400, f"Discount cannot be more than {MAX_DISC_PCT}% of the sub total")
     rows, t = _calc(body.items)
     head = (
         body.clinicId, body.clinicName.strip(), (body.clinicAddress or "").strip(), (body.clinicMobile or "").strip(),
         body.billDate, t["a"], t["d"], t["t"], t["f"], t["m"],
+        body.startDate, body.endDate, body.edition if body.edition in EDITIONS else None,
+        body.billingType if body.billingType in BILLING_TYPES else None, dtype, dval,
     )
     with db.conn() as c:
         cur = c.cursor(as_dict=True)
         if inv_id is None:
             cur.execute(
-                "INSERT INTO Invoices(UserId,ClinicId,ClinicName,ClinicAddress,ClinicMobile,BillDate,TotalAmount,TotalDiscount,TotalTax,TotalFinal,TotalAmc) "
-                "OUTPUT INSERTED.Id VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "INSERT INTO Invoices(UserId,ClinicId,ClinicName,ClinicAddress,ClinicMobile,BillDate,TotalAmount,TotalDiscount,TotalTax,TotalFinal,TotalAmc,"
+                "StartDate,EndDate,Edition,BillingType,DiscountType,DiscountValue) "
+                "OUTPUT INSERTED.Id VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (uid, *head),
             )
             inv_id = cur.fetchone()["Id"]
         else:
             cur.execute(
                 "UPDATE Invoices SET ClinicId=%s,ClinicName=%s,ClinicAddress=%s,ClinicMobile=%s,BillDate=%s,TotalAmount=%s,TotalDiscount=%s,"
-                "TotalTax=%s,TotalFinal=%s,TotalAmc=%s,UpdatedAt=SYSUTCDATETIME() WHERE Id=%s AND UserId=%s",
+                "TotalTax=%s,TotalFinal=%s,TotalAmc=%s,StartDate=%s,EndDate=%s,Edition=%s,BillingType=%s,DiscountType=%s,DiscountValue=%s,"
+                "UpdatedAt=SYSUTCDATETIME() WHERE Id=%s AND UserId=%s",
                 (*head, inv_id, uid),
             )
             if cur.rowcount == 0:
@@ -1751,8 +1917,8 @@ def _save_invoice(uid, body: InvoiceIn, inv_id=None):
             cur.execute("DELETE FROM InvoiceItems WHERE InvoiceId=%s", (inv_id,))
         for r in rows:
             cur.execute(
-                "INSERT INTO InvoiceItems(InvoiceId,PackageName,BillingType,Amount,Discount,TaxPercent,TaxAmount,FinalAmount,AmcAmount,SortOrder) "
-                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                "INSERT INTO InvoiceItems(InvoiceId,PackageName,Edition,BillingType,Amount,Discount,TaxPercent,TaxAmount,FinalAmount,AmcAmount,SortOrder,"
+                "ProductAmount,CloudAmount,InstallAmount,AmcChargeAmount) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (inv_id, *r),
             )
     return get_invoice(inv_id, uid)
@@ -1763,6 +1929,8 @@ def _inv_out(r):
         "id": r["Id"], "clinicId": r["ClinicId"], "clinicName": r["ClinicName"], "clinicAddress": r["ClinicAddress"],
         "clinicMobile": r["ClinicMobile"], "billDate": r["BillDate"], "totalAmount": r["TotalAmount"], "totalDiscount": r["TotalDiscount"],
         "totalTax": r["TotalTax"], "totalFinal": r["TotalFinal"], "totalAmc": r["TotalAmc"], "updatedAt": r["UpdatedAt"],
+        "startDate": r.get("StartDate"), "endDate": r.get("EndDate"), "edition": r.get("Edition"), "billingType": r.get("BillingType"),
+        "discountType": r.get("DiscountType"), "discountValue": r.get("DiscountValue"),
     }
 
 
@@ -1790,8 +1958,10 @@ def get_invoice(iid: int, uid: int = Depends(current_user)):
     out = _inv_out(r)
     out["items"] = [
         {
-            "packageName": i["PackageName"], "billingType": i["BillingType"], "amount": i["Amount"], "discount": i["Discount"],
+            "packageName": i["PackageName"], "edition": i["Edition"], "billingType": i["BillingType"], "amount": i["Amount"], "discount": i["Discount"],
             "taxPercent": i["TaxPercent"], "taxAmount": i["TaxAmount"], "finalAmount": i["FinalAmount"], "amcAmount": i["AmcAmount"],
+            "productAmount": i.get("ProductAmount"), "cloudAmount": i.get("CloudAmount"),
+            "installAmount": i.get("InstallAmount"), "amcChargeAmount": i.get("AmcChargeAmount"),
         }
         for i in db.query("SELECT * FROM InvoiceItems WHERE InvoiceId=%s ORDER BY SortOrder", (iid,))
     ]

@@ -186,6 +186,32 @@ SCHEMA = [
     "IF COL_LENGTH('dbo.Customers','EndDate') IS NULL ALTER TABLE dbo.Customers ADD EndDate DATE NULL",
     "IF COL_LENGTH('dbo.Customers','Duration') IS NULL ALTER TABLE dbo.Customers ADD Duration NVARCHAR(100) NULL",
     "IF COL_LENGTH('dbo.Customers','Address') IS NULL ALTER TABLE dbo.Customers ADD Address NVARCHAR(600) NULL",
+    # package master: defaults copied into new invoice rows
+    "IF COL_LENGTH('dbo.Packages','Description') IS NULL ALTER TABLE dbo.Packages ADD Description NVARCHAR(500) NULL",
+    "IF COL_LENGTH('dbo.Packages','BillingType') IS NULL ALTER TABLE dbo.Packages ADD BillingType NVARCHAR(30) NOT NULL DEFAULT 'One time'",
+    "IF COL_LENGTH('dbo.Packages','Amount') IS NULL ALTER TABLE dbo.Packages ADD Amount DECIMAL(14,2) NOT NULL DEFAULT 0",
+    "IF COL_LENGTH('dbo.Packages','TaxPercent') IS NULL ALTER TABLE dbo.Packages ADD TaxPercent DECIMAL(6,2) NOT NULL DEFAULT 18",
+    "IF COL_LENGTH('dbo.Packages','AmcAmount') IS NULL ALTER TABLE dbo.Packages ADD AmcAmount DECIMAL(14,2) NOT NULL DEFAULT 0",
+    "IF COL_LENGTH('dbo.Packages','IsActive') IS NULL ALTER TABLE dbo.Packages ADD IsActive BIT NOT NULL DEFAULT 1",
+    # two editions per package: Web (cost + cloud per year) and Windows exe (cost + installation + AMC per year)
+    "IF COL_LENGTH('dbo.Packages','WebCost') IS NULL ALTER TABLE dbo.Packages ADD WebCost DECIMAL(14,2) NOT NULL DEFAULT 0",
+    "IF COL_LENGTH('dbo.Packages','WebCloud') IS NULL ALTER TABLE dbo.Packages ADD WebCloud DECIMAL(14,2) NOT NULL DEFAULT 0",
+    "IF COL_LENGTH('dbo.Packages','WinCost') IS NULL ALTER TABLE dbo.Packages ADD WinCost DECIMAL(14,2) NOT NULL DEFAULT 0",
+    "IF COL_LENGTH('dbo.Packages','WinInstall') IS NULL ALTER TABLE dbo.Packages ADD WinInstall DECIMAL(14,2) NOT NULL DEFAULT 0",
+    "IF COL_LENGTH('dbo.Packages','WinAmc') IS NULL ALTER TABLE dbo.Packages ADD WinAmc DECIMAL(14,2) NOT NULL DEFAULT 0",
+    "IF COL_LENGTH('dbo.InvoiceItems','Edition') IS NULL ALTER TABLE dbo.InvoiceItems ADD Edition NVARCHAR(20) NULL",
+    # how a line's amount splits: Web = product + cloud, Windows = product + installation + AMC
+    "IF COL_LENGTH('dbo.InvoiceItems','ProductAmount') IS NULL ALTER TABLE dbo.InvoiceItems ADD ProductAmount DECIMAL(14,2) NULL",
+    "IF COL_LENGTH('dbo.InvoiceItems','CloudAmount') IS NULL ALTER TABLE dbo.InvoiceItems ADD CloudAmount DECIMAL(14,2) NULL",
+    "IF COL_LENGTH('dbo.InvoiceItems','InstallAmount') IS NULL ALTER TABLE dbo.InvoiceItems ADD InstallAmount DECIMAL(14,2) NULL",
+    "IF COL_LENGTH('dbo.InvoiceItems','AmcChargeAmount') IS NULL ALTER TABLE dbo.InvoiceItems ADD AmcChargeAmount DECIMAL(14,2) NULL",
+    # invoice-level details: service period, Web / Windows, billing, one discount for the whole bill
+    "IF COL_LENGTH('dbo.Invoices','StartDate') IS NULL ALTER TABLE dbo.Invoices ADD StartDate DATE NULL",
+    "IF COL_LENGTH('dbo.Invoices','EndDate') IS NULL ALTER TABLE dbo.Invoices ADD EndDate DATE NULL",
+    "IF COL_LENGTH('dbo.Invoices','Edition') IS NULL ALTER TABLE dbo.Invoices ADD Edition NVARCHAR(20) NULL",
+    "IF COL_LENGTH('dbo.Invoices','BillingType') IS NULL ALTER TABLE dbo.Invoices ADD BillingType NVARCHAR(30) NULL",
+    "IF COL_LENGTH('dbo.Invoices','DiscountType') IS NULL ALTER TABLE dbo.Invoices ADD DiscountType NVARCHAR(10) NULL",
+    "IF COL_LENGTH('dbo.Invoices','DiscountValue') IS NULL ALTER TABLE dbo.Invoices ADD DiscountValue DECIMAL(14,2) NULL",
     """IF OBJECT_ID('dbo.Durations') IS NULL CREATE TABLE dbo.Durations(
         Id INT IDENTITY PRIMARY KEY,
         UserId INT NOT NULL REFERENCES dbo.Users(Id),
